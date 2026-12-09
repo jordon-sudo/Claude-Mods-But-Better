@@ -1,8 +1,10 @@
 {
   "name": "llm-council",
-  "version": "0.1.0",
-  "description": "An LLM council through OmniRoute: other models answer the same question, rank every answer blind (Claude's own proposal included), and a chairman model writes the verdict, so Claude Code isn't only checking its own work.",
-  "author": { "name": "jordon-sudo" },
+  "version": "0.2.0",
+  "description": "An LLM council through OmniRoute, convened only by /council: other models answer the same question, rank every answer blind (Claude's own proposal included), and a chairman model writes the verdict, so Claude Code isn't only checking its own work.",
+  "author": {
+    "name": "jordon-sudo"
+  },
   "types": "./types/index.d.ts",
   "userConfig": {
     "baseUrl": {
@@ -16,6 +18,12 @@
       "title": "OmniRoute API key",
       "sensitive": true,
       "description": "Optional: an OmniRoute API key, sent as a Bearer token to OmniRoute only. Empty: the key Claude Code already sends to OmniRoute is reused, when the URL above is that same gateway."
+    },
+    "combo": {
+      "type": "string",
+      "title": "Council combo",
+      "description": "An OmniRoute combo whose models sit on the council, one seat each; its first model chairs. Takes the place of Council members. /council free-combo create makes `council-free` from your free models and sets it here.",
+      "default": ""
     },
     "members": {
       "type": "string",

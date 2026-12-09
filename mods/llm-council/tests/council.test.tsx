@@ -7,8 +7,10 @@ import {
   FIRST_SYSTEM,
   REVIEW_SYSTEM,
   anonymize,
+  comboModels,
   isClaude,
   labelAt,
+  pickFreeModels,
   parseList,
   parseRanking,
   standings,
@@ -66,7 +68,13 @@ test('thinking is stripped, lists are split, and Claude models are spotted', () 
 type Sent = { model: string; system: string; user: string }
 
 /** Each model answers by stage; reviewers always rank the proposal last. */
-const engine = (on: On, store: Record<string, unknown>, sent: Sent[], failing: string[] = []) => {
+type Api = { combos?: unknown; free?: unknown; rates?: unknown; posted?: unknown[]; prompts?: string[] }
+
+const engine = (on: On, store: Record<string, unknown>, sent: Sent[], failing: string[] = [], api: Api = {}) => {
+  on('prompt.submit', (_, e) => {
+    api.prompts?.push(e.text)
+    return { text: e.text }
+  })
   on('clock.now', () => ({ value: NOW }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('env.get', (_, e) => ({ value: e.name === 'ANTHROPIC_BASE_URL' ? 'http://localhost:20128/v1' : e.name === 'ANTHROPIC_AUTH_TOKEN' ? 'sk-omni' : undefined }))
@@ -78,8 +86,17 @@ const engine = (on: On, store: Record<string, unknown>, sent: Sent[], failing: s
   on('tool.register', (_, e) => ({ value: { tool: `mcp__llm-council__${e.name}` } }) as never)
   on('command.register', () => ({ value: { command: 'council' } }))
   on('ui.status', () => ({ value: undefined }))
+
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('http.fetch', (_, e) => {
+    const json = (status: number, v: unknown) => ({ value: { status, ok: status < 300, headers: {}, text: JSON.stringify(v) } })
+    if (e.url.endsWith('/api/combos') && e.init?.method === 'POST') {
+      api.posted?.push(JSON.parse(String(e.init.body)))
+      return json(201, { ok: true })
+    }
+    if (e.url.includes('/api/combos')) return api.combos === undefined ? json(401, {}) : json(200, api.combos)
+    if (e.url.includes('/api/free-models')) return api.free === undefined ? json(401, {}) : json(200, api.free)
+    if (e.url.includes('/api/rate-limits')) return api.rates === undefined ? json(401, {}) : json(200, api.rates)
     const body = JSON.parse(String(e.init?.body ?? '{}')) as { model: string; messages: { content: string }[] }
     const [system, user] = [body.messages[0]?.content ?? '', body.messages[1]?.content ?? '']
     sent.push({ model: body.model, system, user })
@@ -92,17 +109,23 @@ const engine = (on: On, store: Record<string, unknown>, sent: Sent[], failing: s
       const rest = labels.filter(l => l !== proposal)
       text = `Critique.\n\nFINAL RANKING:\n${[...rest, proposal].map((l, i) => `${i + 1}. ${l}`).join('\n')}`
     } else if (system === CHAIR_SYSTEM) text = 'VERDICT: use a queue.\nISSUES: the proposal polls.\nANSWER: a queue.'
-    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ choices: [{ message: { content: text } }] }) } }
+    return json(200, { model: body.model === 'council-free' ? `served-${sent.length}` : body.model, choices: [{ message: { content: text } }] })
   })
 }
 
 const start = ($: Engine) => $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+
+const RUN = { origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } }
+const setup = ($: Engine, args: string) => $.command.run({ command: 'council-setup', args, ...RUN } as never) as Promise<{ text?: string }>
+/** The person runs the /council skill: the prompt arrives as that command. */
+const council = ($: Engine, args: string) => $.prompt.submit({ text: `/council ${args}`, command: { name: 'llm-council:council', args } } as never)
 
 test('the council answers, ranks Claude\'s proposal blind, and the chairman rules', async ($, on) => {
   const sent: Sent[] = []
   const store: Record<string, unknown> = { members: 'nvidia/qwen3-coder, gemini/gemini-2.5-pro' }
   engine(on, store, sent)
   await start($)
+  await council($, 'Poll or queue?')
 
   const ran = await $.tool.run({ tool: TOOL, question: 'Poll or queue?', context: 'x.ts', proposal: 'MY PROPOSAL: poll every second.' } as never)
   const text = String((ran as { result?: unknown }).result)
@@ -122,6 +145,7 @@ test('a member that fails is skipped, and the rest still meet', async ($, on) =>
   const sent: Sent[] = []
   engine(on, { members: 'a/one, b/two, c/three' }, sent, ['b/two'])
   await start($)
+  await council($, 'Q?')
   const ran = await $.tool.run({ tool: TOOL, question: 'Q?' } as never)
   const text = String((ran as { result?: unknown }).result)
   expect(text).toContain('Did not answer: b/two (503 all targets skipped)')
@@ -132,8 +156,9 @@ test('with no members it says how to pick some, and calls nothing', async ($, on
   const sent: Sent[] = []
   engine(on, {}, sent)
   await start($)
+  await council($, 'Q?')
   const ran = await $.tool.run({ tool: TOOL, question: 'Q?' } as never)
-  expect(String((ran as { deny?: unknown }).deny)).toContain('/council members')
+  expect(String((ran as { deny?: unknown }).deny)).toContain('/council-setup combo')
   expect(sent).toHaveLength(0)
 })
 
@@ -141,26 +166,120 @@ test('/council members stores the list and warns about Claude models', async ($,
   const store: Record<string, unknown> = {}
   engine(on, store, [])
   await start($)
-  const out = await $.command.run({ command: 'council', args: 'members nvidia/qwen3-coder, cc/claude-opus-4', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as never)
+  const out = await setup($, 'members nvidia/qwen3-coder, cc/claude-opus-4')
   expect(store.members).toBe('nvidia/qwen3-coder, cc/claude-opus-4')
   expect(String((out as { text?: unknown }).text)).toContain('is a Claude model')
 })
 
-test('the guidance is in the system prompt unless /council auto off', async ($, on) => {
-  const store: Record<string, unknown> = {}
-  engine(on, store, [])
-  on('prompt.compose', () => ({ sections: [] }))
+test('Claude can\'t convene the council on its own; /council arms it for one call', async ($, on) => {
+  const sent: Sent[] = []
+  const prompts: string[] = []
+  engine(on, { members: 'a/one, b/two' }, sent, [], { prompts })
   await start($)
-  const ask = { model: 'claude-sonnet-4-5', promptModel: 'claude-sonnet-4-5', surfaces: ['terminal'] as const, tools: [], outputStyle: null, traits: [] }
-  const ids = async () => (await $.prompt.compose(ask as never)).sections.map(s => s.id)
-  expect(await ids()).toContain('llm-council:guidance')
-  store.auto = false
-  expect(await ids()).not.toContain('llm-council:guidance')
+
+  const unasked = await $.tool.run({ tool: TOOL, question: 'Q?' } as never)
+  expect(String((unasked as { deny?: unknown }).deny)).toContain('only meets when the person runs /council')
+  expect(sent).toHaveLength(0)
+
+  await council($, 'Is this migration safe?')
+
+  await $.tool.run({ tool: TOOL, question: 'Is this migration safe?', proposal: 'MY PROPOSAL: yes.' } as never)
+  expect(sent.length).toBe(5)
+  // Once is all: a second call is refused.
+  const again = await $.tool.run({ tool: TOOL, question: 'Again?' } as never)
+  expect(String((again as { deny?: unknown }).deny)).toContain('only meets')
+})
+
+test('a combo\'s models are the members, one seat each', () => {
+  const body = {
+    combos: [
+      {
+        name: 'Council-Free',
+        models: [
+          'nvidia/qwen/qwen3-coder',
+          { kind: 'model', providerId: 'logfare', model: 'deepseek-v4.1-flash' },
+          { kind: 'combo-ref', comboName: 'other' },
+          { kind: 'model', model: 'gemini/gemini-2.5-flash' },
+        ],
+      },
+    ],
+  }
+  expect(comboModels(body, 'council-free')).toEqual(['nvidia/qwen/qwen3-coder', 'logfare/deepseek-v4.1-flash', 'gemini/gemini-2.5-flash'])
+  expect(comboModels(body, 'missing')).toBeNull()
+})
+
+test('the council combo sets the members, and without its list each seat asks the combo', async ($, on) => {
+  const sent: Sent[] = []
+  engine(on, { combo: 'council-free' }, sent, [], {
+    combos: { combos: [{ name: 'council-free', models: ['nvidia/m1', 'logfare/m2'] }] },
+  })
+  await start($)
+  await council($, 'Q?')
+  await $.tool.run({ tool: TOOL, question: 'Q?' } as never)
+  expect(sent.filter(s => s.system === FIRST_SYSTEM).map(s => s.model).sort()).toEqual(['logfare/m2', 'nvidia/m1'])
+})
+
+test('with the combo list unreadable, three seats ask the combo and are named by who served', async ($, on) => {
+  const sent: Sent[] = []
+  engine(on, { combo: 'council-free' }, sent)
+  await start($)
+  await council($, 'Q?')
+  const ran = await $.tool.run({ tool: TOOL, question: 'Q?' } as never)
+  expect(sent.filter(s => s.system === FIRST_SYSTEM).map(s => s.model)).toEqual(['council-free', 'council-free', 'council-free'])
+  expect(String((ran as { result?: unknown }).result)).toMatch(/served-\d+ \(via council-free, seat 1\)/)
+})
+
+test('free models: one renewing model per connected provider, biggest first, no one-time credits', () => {
+  const picked = pickFreeModels(
+    [
+      { provider: 'nvidia', modelId: 'qwen/qwen3-coder', freeType: 'recurring-monthly', monthlyTokens: 90_000_000, tos: 'ok' },
+      { provider: 'nvidia', modelId: 'meta/llama-3.3', freeType: 'recurring-monthly', monthlyTokens: 50_000_000, tos: 'ok' },
+      { provider: 'logfare', modelId: 'deepseek-v4.1-flash', freeType: 'recurring-daily', monthlyTokens: 60_000_000, tos: 'caution' },
+      { provider: 'alibaba', modelId: 'qwen3.8-max', freeType: 'one-time-initial', monthlyTokens: 0, tos: 'caution' },
+      { provider: 'groq', modelId: 'llama', freeType: 'recurring-daily', monthlyTokens: 99_000_000, tos: 'ok' },
+      { provider: 'gemini', modelId: 'gemini-2.5-flash-lite', freeType: 'recurring-uncapped', monthlyTokens: 0, tos: 'ok' },
+      { provider: 'gemini', modelId: 'gemini-2.5-flash', freeType: 'recurring-uncapped', monthlyTokens: 0, tos: 'ok' },
+      { provider: 'gemini', modelId: 'gemma-old', freeType: 'discontinued', monthlyTokens: 0, tos: 'ok' },
+    ],
+    ['nvidia', 'logfare', 'alibaba', 'grok-cli', 'gemini'],
+  )
+  // Uncapped first, then the biggest allowance; full models over lite ones.
+  expect(picked).toEqual(['gemini/gemini-2.5-flash', 'nvidia/qwen/qwen3-coder', 'logfare/deepseek-v4.1-flash'])
+})
+
+test('/council free-combo shows the plan, and create saves it round-robin and selects it', async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const posted: unknown[] = []
+  engine(on, store, [], [], {
+    free: {
+      models: [
+        { provider: 'nvidia', modelId: 'qwen/qwen3-coder', freeType: 'recurring-monthly', monthlyTokens: 90_000_000 },
+        { provider: 'logfare', modelId: 'deepseek-v4.1-flash', freeType: 'recurring-daily', monthlyTokens: 60_000_000 },
+      ],
+    },
+    rates: { connections: [{ provider: 'nvidia' }, { provider: 'logfare' }, { provider: 'grok-cli' }] },
+    posted,
+  })
+  await start($)
+  const plan = await setup($, 'free-combo')
+  expect(plan.text).toContain('1. nvidia/qwen/qwen3-coder  (chairman)')
+  expect(posted).toHaveLength(0)
+
+  const made = await setup($, 'free-combo create')
+  expect(made.text).toContain('Saved `council-free`')
+  expect(posted[0]).toEqual({
+    name: 'council-free',
+    description: 'Free models for the LLM council, one per provider. Made by the llm-council mod.',
+    models: ['nvidia/qwen/qwen3-coder', 'logfare/deepseek-v4.1-flash'],
+    strategy: 'round-robin',
+  })
+  expect(store.combo).toBe('council-free')
 })
 
 test('the pane shows each member, the blind ranking with the proposal marked, and the verdict', async ($, on) => {
   engine(on, { members: 'nvidia/qwen3-coder, gemini/gemini-2.5-pro' }, [])
   await start($)
+  await council($, 'Poll or queue?')
   await $.tool.run({ tool: TOOL, question: 'Poll or queue?', proposal: 'MY PROPOSAL: poll.' } as never)
   const ui = await $.ui.mount({
     plugin: 'llm-council',
@@ -183,4 +302,18 @@ test('the pane shows each member, the blind ranking with the proposal marked, an
   expect(shown).toContain('Claude’s proposal')
   expect(shown).toContain('VERDICT: use a queue.')
   await ui.unmount()
+})
+
+test('the turn /council started ends, and the tool is gone with it', async ($, on) => {
+  const sent: Sent[] = []
+  engine(on, { members: 'a/one, b/two' }, sent)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }) as never)
+  on('turn.complete', () => ({ text: '' }))
+  await start($)
+  await council($, 'Q?')
+  await $.turn.start({ text: 'hi', turnId: 't1' } as never)
+  await $.turn.complete({ answer: 'done', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer' } as never)
+  const late = await $.tool.run({ tool: TOOL, question: 'Q?' } as never)
+  expect(String((late as { deny?: unknown }).deny)).toContain('only meets')
+  expect(sent).toHaveLength(0)
 })

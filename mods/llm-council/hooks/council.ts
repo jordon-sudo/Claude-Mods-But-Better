@@ -211,3 +211,81 @@ export const report = (args: {
   )
   return lines.join('\n')
 }
+
+type Json = Record<string, unknown>
+const isRecord = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
+const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null)
+
+/**
+ * The model ids a combo routes to, in its order, from `GET /api/combos`:
+ * `provider/model` strings and model steps. Nested combos and wildcards are
+ * left out: a council needs named models. Null when there is no such combo.
+ */
+export const comboModels = (body: unknown, name: string): string[] | null => {
+  const list = isRecord(body) && Array.isArray(body.combos) ? body.combos : Array.isArray(body) ? body : []
+  const combo = list.find(c => isRecord(c) && str(c.name)?.toLowerCase() === name.toLowerCase())
+  if (!isRecord(combo) || !Array.isArray(combo.models)) return null
+  const out: string[] = []
+  for (const step of combo.models) {
+    if (typeof step === 'string') {
+      if (step.includes('/')) out.push(step.trim())
+      continue
+    }
+    if (!isRecord(step) || (step.kind !== undefined && step.kind !== 'model')) continue
+    const model = str(step.model)
+    if (model === null) continue
+    const provider = str(step.providerId)
+    out.push(provider !== null && !model.startsWith(`${provider}/`) ? `${provider}/${model}` : model)
+  }
+  return [...new Set(out)]
+}
+
+/** One entry of OmniRoute's free-model catalog (`GET /api/free-models`). */
+export type FreeModel = { provider: string; modelId: string; freeType: string; monthlyTokens: number; tos: string }
+
+export const readFreeModels = (body: unknown): FreeModel[] =>
+  (isRecord(body) && Array.isArray(body.models) ? body.models : [])
+    .filter(isRecord)
+    .map(m => ({
+      provider: str(m.provider) ?? '',
+      modelId: str(m.modelId) ?? '',
+      freeType: str(m.freeType) ?? '',
+      monthlyTokens: typeof m.monthlyTokens === 'number' ? m.monthlyTokens : 0,
+      tos: str(m.tos) ?? '',
+    }))
+    .filter(m => m.provider !== '' && m.modelId !== '')
+
+/** The most different providers a free council takes. */
+export const FREE_SEATS = 5
+
+/** A free model's allowance: an uncapped one beats any capped one. */
+const allowance = (m: FreeModel): number => (m.freeType === 'recurring-uncapped' ? Infinity : m.monthlyTokens)
+
+/** Cut-down variants rank after the full model when allowances tie. */
+const isSmall = (id: string): boolean => /(^|[-_/.])(lite|mini|nano|tiny)\b/i.test(id)
+
+/**
+ * A free council: for each provider you have connected, its free model that
+ * renews (daily, monthly or uncapped, never one-time credits or discontinued)
+ * with the largest allowance, a full model over a lite one, one per provider
+ * so the members differ, Claude left out. The biggest allowances first: the
+ * first one is the chairman.
+ */
+export const pickFreeModels = (catalog: readonly FreeModel[], connected: readonly string[]): string[] => {
+  const have = new Set(connected.map(p => p.toLowerCase()))
+  const better = (a: FreeModel, b: FreeModel) =>
+    allowance(a) !== allowance(b) ? allowance(a) > allowance(b) : isSmall(b.modelId) && !isSmall(a.modelId)
+  const best = new Map<string, FreeModel>()
+  for (const m of catalog) {
+    if (!have.has(m.provider.toLowerCase())) continue
+    if (!m.freeType.startsWith('recurring')) continue
+    const id = `${m.provider}/${m.modelId}`
+    if (isClaude(id)) continue
+    const held = best.get(m.provider)
+    if (held === undefined || better(m, held)) best.set(m.provider, m)
+  }
+  return [...best.values()]
+    .sort((a, b) => (allowance(b) === allowance(a) ? 0 : allowance(b) > allowance(a) ? 1 : -1))
+    .slice(0, FREE_SEATS)
+    .map(m => `${m.provider}/${m.modelId}`)
+}

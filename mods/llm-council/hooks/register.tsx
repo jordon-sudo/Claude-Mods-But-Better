@@ -8,10 +8,13 @@ import {
   REVIEW_SYSTEM,
   anonymize,
   chairPrompt,
+  comboModels,
   firstPrompt,
   isClaude,
   parseList,
   parseRanking,
+  pickFreeModels,
+  readFreeModels,
   report,
   reviewPrompt,
   standings,
@@ -40,19 +43,6 @@ const IDLE: CouncilRun = {
   error: null,
 }
 const lastRun = atom({ plugin: 'llm-council', key: 'run' } as const, IDLE, { shape: 'run-1' })
-
-export const GUIDANCE = `## LLM council
-
-You have the tool ${TOOL}. It sends a question to other models through OmniRoute: each answers independently, then all of them rank every answer blind, and a chairman model writes the verdict. Your own agreement with yourself is not verification; use the council for a second opinion that isn't you.
-
-Call it:
-- before committing to a non-trivial design, architecture or approach with real trade-offs;
-- before telling the user a non-trivial change is done and correct;
-- when the user asks for a review or a second opinion, or when you have gone back and forth on something.
-
-Pass your own answer as \`proposal\`: it is ranked blind against theirs, and the result tells you where it placed. The members cannot see the project, so put what they need in \`context\`: the relevant code, the diff, errors, constraints. Keep the question specific.
-
-When the council disagrees with you, tell the user, and check the point before you dismiss it. Don't call it for trivial edits or for facts you can check by running code.`
 
 /** Where to send requests, and with what key. */
 type Gateway = { base: string; token: string | undefined }
@@ -85,7 +75,7 @@ async function resolveGateway($: EngineInterface, options: Readonly<Record<strin
   return { base, token }
 }
 
-type Said = { ok: true; text: string } | { ok: false; error: string }
+type Said = { ok: true; text: string; served: string | null } | { ok: false; error: string }
 
 /** One chat completion through OmniRoute's OpenAI-compatible endpoint. Never rejects. */
 async function ask($: EngineInterface, gw: Gateway, model: string, system: string, user: string): Promise<Said> {
@@ -118,7 +108,8 @@ async function ask($: EngineInterface, gw: Gateway, model: string, system: strin
       const err = (body as { error?: { message?: unknown } } | null)?.error?.message
       return { ok: false, error: `${res.status}${typeof err === 'string' ? ` ${err.slice(0, 120)}` : ''}` }
     }
-    const content = (body as { choices?: { message?: { content?: unknown } }[] } | null)?.choices?.[0]?.message?.content
+    const reply = body as { model?: unknown; choices?: { message?: { content?: unknown } }[] } | null
+    const content = reply?.choices?.[0]?.message?.content
     const text =
       typeof content === 'string'
         ? content
@@ -126,29 +117,70 @@ async function ask($: EngineInterface, gw: Gateway, model: string, system: strin
           ? content.map(p => (typeof p?.text === 'string' ? p.text : '')).join('')
           : ''
     const answer = stripThinking(text)
-    return answer === '' ? { ok: false, error: 'empty answer' } : { ok: true, text: answer }
+    const served = typeof reply?.model === 'string' && reply.model.trim() !== '' ? reply.model.trim() : null
+    return answer === '' ? { ok: false, error: 'empty answer' } : { ok: true, text: answer, served }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message.slice(0, 120) : 'no answer' }
   }
 }
 
-/** The members and chairman: `/council` choices first, then the mod's settings. */
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+/** GETs one JSON endpoint of OmniRoute's management API; null when it can't. */
+async function getJson($: EngineInterface, gw: Gateway, url: string): Promise<unknown> {
+  try {
+    const res = await $.http.fetch(url, {
+      headers: { accept: 'application/json', ...(gw.token ? { authorization: `Bearer ${gw.token}` } : {}) },
+      timeoutMs: 10_000,
+    })
+    return res.ok ? (JSON.parse(res.text) as unknown) : null
+  } catch {
+    return null
+  }
+}
+
+/** A setting: what `/council` stored, else the mod's own option. */
+async function setting($: EngineInterface, options: Readonly<Record<string, unknown>>, key: string): Promise<string> {
+  const stored = await $.store.get(key).catch(() => undefined)
+  return typeof stored === 'string' && stored.trim() !== '' ? stored.trim() : optionText(options, key)
+}
+
+/** How many seats a combo gets when its models can't be read and every call goes to the combo itself. */
+const COMBO_SEATS = 3
+
+/**
+ * The members and chairman. With a council combo, its models are the members
+ * (read from OmniRoute's combo list); if that list can't be read, every seat
+ * calls the combo by name and OmniRoute picks. Else the members setting.
+ */
 async function seating($: EngineInterface, options: Readonly<Record<string, unknown>>) {
-  const storedMembers = await $.store.get('members').catch(() => undefined)
-  const storedChair = await $.store.get('chairman').catch(() => undefined)
-  const members = parseList(typeof storedMembers === 'string' && storedMembers.trim() ? storedMembers : optionText(options, 'members'))
-  const chair = (typeof storedChair === 'string' && storedChair.trim()) || optionText(options, 'chairman') || members[0] || ''
-  return { members, chairman: chair }
+  const combo = await setting($, options, 'combo')
+  let members: string[] = []
+  let viaCombo: string | null = null
+  if (combo !== '') {
+    const gw = await resolveGateway($, options)
+    const body = await getJson($, gw, `${gw.base}/api/combos?limit=200`)
+    const steps = body !== null ? comboModels(body, combo) : null
+    if (steps !== null && steps.length > 0) members = steps
+    else {
+      members = Array.from({ length: COMBO_SEATS }, () => combo)
+      viaCombo = combo
+    }
+  } else {
+    members = parseList(await setting($, options, 'members'))
+  }
+  const chair = (await setting($, options, 'chairman')) || members[0] || ''
+  return { members, chairman: chair, combo: combo || null, viaCombo }
 }
 
 const NO_MEMBERS =
-  'The LLM council has no members yet. Run `/council models` to list what OmniRoute serves, then `/council members <model>, <model>, …` (two or more, ideally not Claude models).'
+  'The LLM council has no members yet. Set a council combo (`/council-setup combo <name>`, or `/council-setup free-combo` to build one from free models), or pick models with `/council-setup members <model>, <model>, …`.'
 
 type Question = { question: string; context: string; proposal: string }
 
 /** Runs the three stages, keeping the pane's atom current, and returns the report. */
 async function convene($: EngineInterface, options: Readonly<Record<string, unknown>>, q: Question): Promise<{ text: string; isError: boolean }> {
-  const { members, chairman } = await seating($, options)
+  const { members, chairman, viaCombo } = await seating($, options)
   const at = await $.clock.now()
   const base: CouncilRun = { ...IDLE, at, question: q.question, hasProposal: q.proposal.trim() !== '', chairman }
 
@@ -157,7 +189,7 @@ async function convene($: EngineInterface, options: Readonly<Record<string, unkn
     return { text: NO_MEMBERS, isError: true }
   }
   if (members.length + (base.hasProposal ? 1 : 0) < 2) {
-    const why = 'The council needs at least two answers: add another member with /council members.'
+    const why = 'The council needs at least two answers: add another member with /council-setup members.'
     await update($, lastRun, () => ({ ...base, phase: 'failed' as const, error: why }))
     return { text: why, isError: true }
   }
@@ -180,13 +212,18 @@ async function convene($: EngineInterface, options: Readonly<Record<string, unkn
       await setSeat(i, { answer: said.ok ? 'done' : said.error })
       answered += 1
       status(`Council: ${answered}/${members.length} answered`)
-      return { model, said }
+      return { model, said, i }
     }),
   )
   const failed = first.filter(f => !f.said.ok).map(f => ({ model: f.model, error: (f.said as { error: string }).error }))
+  const authorOf = (model: string, i: number, served: string | null) =>
+    model === viaCombo ? `${served ?? 'unknown model'} (via ${model}, seat ${i + 1})` : model
   const answers = first
     .filter(f => f.said.ok)
-    .map(f => ({ author: f.model, text: (f.said as { text: string }).text, isProposal: false }))
+    .map(f => {
+      const ok = f.said as { text: string; served: string | null }
+      return { author: authorOf(f.model, f.i, ok.served), text: ok.text, isProposal: false }
+    })
   if (base.hasProposal) answers.push({ author: PROPOSAL_AUTHOR, text: q.proposal.trim(), isProposal: true })
 
   if (answers.length < 2) {
@@ -201,10 +238,8 @@ async function convene($: EngineInterface, options: Readonly<Record<string, unkn
   const labels = entries.map(e => e.label)
   await update($, lastRun, held => ({ ...held, phase: 'reviewing' as const }))
   let reviewed = 0
-  const reviewers = members.map((model, i) => ({ model, i })).filter(({ model }) => !failed.some(f => f.model === model))
-  for (const { i } of members.map((model, i) => ({ model, i })).filter(({ model }) => failed.some(f => f.model === model))) {
-    await setSeat(i, { review: 'skipped' })
-  }
+  const reviewers = first.filter(f => f.said.ok).map(f => ({ model: f.model, i: f.i }))
+  for (const f of first.filter(f => !f.said.ok)) await setSeat(f.i, { review: 'skipped' })
   status(`Council: 0/${reviewers.length} reviews`)
   const reviews: Review[] = (
     await Promise.all(
@@ -257,7 +292,7 @@ async function listModels($: EngineInterface, options: Readonly<Record<string, u
     return (
       `OmniRoute serves ${ids.length} models; ${others.length} are not Claude (pick from these):\n` +
       others.map(id => `  ${id}`).join('\n') +
-      '\n\nThen: /council members <model>, <model>, <model>'
+      '\n\nThen: /council-setup members <model>, <model>, <model>'
     )
   } catch {
     return `OmniRoute did not answer at ${gw.base}.`
@@ -282,102 +317,218 @@ const seatMark = (state: string): { glyph: string; color: string } =>
         ? { glyph: '–', color: '#6b6b6b' }
         : { glyph: '✗', color: '#ff3b3b' }
 
+/** The council's tool, as Claude sees it. It exists only during a turn `/council` started. */
+const TOOL_SPEC = {
+  name: 'council',
+  title: 'LLM council',
+  description:
+    'Ask a council of other models, through OmniRoute, for an independent answer and a blind peer review. ' +
+    'Each member answers the question, every member ranks all answers anonymously (your `proposal` included), and a chairman writes the verdict. ' +
+    'Returns the verdict, the ranking, where your proposal placed, and each answer. Takes a minute or more. ' +
+    'Only available when the person ran /council; call it once.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      question: { type: 'string', description: 'The question or decision, specific and self-contained.' },
+      context: {
+        type: 'string',
+        description: 'What the members need to answer well: relevant code, the diff, errors, constraints. They cannot see the project.',
+      },
+      proposal: { type: 'string', description: 'Your own answer or plan, to be ranked blind against theirs.' },
+    },
+    required: ['question'],
+  },
+  isReadOnly: true as const,
+  isDeferred: false,
+}
+
+/** Whether a slash command is this mod's /council skill, however the engine names it. */
+export const isCouncilSkill = (name: string): boolean => /(^|:)council$/i.test(name)
+
+/**
+ * The lock: the tool is registered when the person runs `/council <question>`
+ * and taken away once it has run or that turn ends, so Claude can't convene
+ * the council on its own.
+ */
+let isArmed = false
+let hasTurnStarted = false
+let disposeTool: (() => Promise<void>) | null = null
+
+async function arm($: EngineInterface) {
+  if (disposeTool === null) disposeTool = (await $.tool.register(TOOL_SPEC)).dispose ?? null
+  isArmed = true
+  hasTurnStarted = false
+}
+
+async function disarm() {
+  isArmed = false
+  hasTurnStarted = false
+  const dispose = disposeTool
+  disposeTool = null
+  await dispose?.().catch(() => undefined)
+}
+
+export const COMBO_NAME = 'council-free'
+
+/** `/council-setup free-combo`: the free council OmniRoute can field, and with `create`, the combo saved and chosen. */
+async function freeCombo($: EngineInterface, options: Readonly<Record<string, unknown>>, create: boolean): Promise<string> {
+  const gw = await resolveGateway($, options)
+  const [catalog, rates] = await Promise.all([
+    getJson($, gw, `${gw.base}/api/free-models`),
+    getJson($, gw, `${gw.base}/api/rate-limits`),
+  ])
+  if (catalog === null || rates === null) {
+    return `OmniRoute's management API didn't answer at ${gw.base}. It needs a manage-scope API key: /config → llm-council → OmniRoute API key.`
+  }
+  const connections = isObject(rates) && Array.isArray(rates.connections) ? rates.connections : []
+  const providers = connections.map(c => (isObject(c) && typeof c.provider === 'string' ? c.provider : '')).filter(p => p !== '')
+  const picks = pickFreeModels(readFreeModels(catalog), providers)
+  if (picks.length < 2) {
+    return (
+      `Only ${picks.length} free model${picks.length === 1 ? '' : 's'} among your connected providers (${[...new Set(providers)].join(', ') || 'none'}). ` +
+      'A council needs two or more: connect another free provider in OmniRoute, or pick models with /council-setup members.'
+    )
+  }
+  const plan = picks.map((m, i) => `  ${i + 1}. ${m}${i === 0 ? '  (chairman)' : ''}`).join('\n')
+  if (!create) {
+    return `A free council from your connected providers, one model each:\n${plan}\n\nRun /council-setup free-combo create to save it in OmniRoute as \`${COMBO_NAME}\` and use it.`
+  }
+  try {
+    const res = await $.http.fetch(`${gw.base}/api/combos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(gw.token ? { authorization: `Bearer ${gw.token}` } : {}) },
+      body: JSON.stringify({
+        name: COMBO_NAME,
+        description: 'Free models for the LLM council, one per provider. Made by the llm-council mod.',
+        models: picks,
+        strategy: 'round-robin',
+      }),
+      timeoutMs: 15_000,
+    })
+    if (res.status === 400 && /already exists/i.test(res.text)) {
+      await $.store.set('combo', COMBO_NAME)
+      return `\`${COMBO_NAME}\` already exists in OmniRoute; the council now uses it as it is. Delete it in OmniRoute and run this again to rebuild it.`
+    }
+    if (!res.ok) return `OmniRoute refused the combo (${res.status}): ${res.text.slice(0, 200)}`
+  } catch {
+    return `OmniRoute did not answer at ${gw.base}.`
+  }
+  await $.store.set('combo', COMBO_NAME)
+  return `Saved \`${COMBO_NAME}\` in OmniRoute and set it as the council combo:\n${plan}`
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
-    await $.tool.register({
-      name: 'council',
-      title: 'LLM council',
-      description:
-        'Ask a council of other models, through OmniRoute, for an independent answer and a blind peer review. ' +
-        'Each member answers the question, every member ranks all answers anonymously (your `proposal` included), and a chairman writes the verdict. ' +
-        'Returns the verdict, the ranking, where your proposal placed, and each answer. Takes a minute or more.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          question: { type: 'string', description: 'The question or decision, specific and self-contained.' },
-          context: {
-            type: 'string',
-            description: 'What the members need to answer well: relevant code, the diff, errors, constraints. They cannot see the project.',
-          },
-          proposal: {
-            type: 'string',
-            description: 'Your own answer or plan, to be ranked blind against theirs. Leave out to only ask.',
-          },
-        },
-        required: ['question'],
-      },
-      isReadOnly: true,
-      isDeferred: false,
-    })
     await $.command.register({
-      name: 'council',
-      description: 'LLM council through OmniRoute: ask, pick members, show the last verdict',
-      argumentHint: '[ask <question>|models|members <a, b, c>|chair <model>|auto on|off]',
+      name: 'council-setup',
+      description: 'Set up the LLM council (/council <question> convenes it), or show the last verdict',
+      argumentHint: 'combo <name> | free-combo [create] | members … | chair … | models | ask <question>',
     })
     return next(e)
   })
 
+  // `/council <question>` is the skill: it alone arms the tool, for that turn.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command !== undefined && isCouncilSkill(e.command.name)) {
+      await arm($)
+      void $.ui.open({ id: PANE, title: 'LLM council' }).catch(() => undefined)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('turn.start', async ($, e, next) => {
+    if (isArmed) hasTurnStarted = true
+    return next(e)
+  })
+  on('turn.complete', async ($, e, next) => {
+    if (isArmed && hasTurnStarted) await disarm()
+    return next(e)
+  })
+  on('turn.abort', async ($, e, next) => {
+    if (isArmed && hasTurnStarted) await disarm()
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('tool.run', { tool: TOOL }, async ($, e) => {
+    if (!isArmed) return { deny: 'The LLM council only meets when the person runs /council <question>.' }
     const input = e as unknown as Record<string, unknown>
     const text = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '')
     if (text('question').trim() === '') return { deny: 'The council needs a question.' }
+    await disarm()
     const ran = await convene($, options, { question: text('question'), context: text('context'), proposal: text('proposal') })
     return ran.isError ? { deny: ran.text } : { result: ran.text, content: [{ type: 'text' as const, text: ran.text }] }
   })
 
-  on('command.run', { command: 'council' }, async ($, e) => {
+  on('command.run', { command: 'council-setup' }, async ($, e) => {
     const args = e.args.trim()
-    const [verb = '', ...rest] = args.split(/\s+/)
+    const [verb = ''] = args.split(/\s+/)
     const tail = args.slice(verb.length).trim()
 
     switch (verb.toLowerCase()) {
+      case '':
+      case 'pane':
+        await $.ui.open({ id: PANE, title: 'LLM council' })
+        return { text: 'Opened the council pane. /council <question> convenes one.' }
       case 'models':
         return { text: await listModels($, options) }
+      case 'combo': {
+        if (tail === '') {
+          const combo = await setting($, options, 'combo')
+          return { text: combo === '' ? 'No council combo is set: /council-setup combo <name>, or /council-setup free-combo.' : `The council uses the combo \`${combo}\`.` }
+        }
+        const name = tail.toLowerCase() === 'none' ? '' : tail
+        await $.store.set('combo', name)
+        if (name === '') return { text: 'The council no longer uses a combo; it uses /council-setup members.' }
+        const { members, viaCombo } = await seating($, options)
+        return {
+          text:
+            viaCombo !== null
+              ? `The council uses \`${name}\`. Its models couldn't be read, so each of ${members.length} seats asks the combo and OmniRoute picks (round-robin spreads them).`
+              : `The council uses \`${name}\`: ${members.join(', ')}.`,
+        }
+      }
+      case 'free-combo':
+        return { text: await freeCombo($, options, tail.toLowerCase() === 'create') }
       case 'members': {
         if (tail === '') {
-          const { members, chairman } = await seating($, options)
-          return { text: members.length > 0 ? `Members: ${members.join(', ')}. Chairman: ${chairman}.` : NO_MEMBERS }
+          const { members, chairman, combo } = await seating($, options)
+          return {
+            text:
+              members.length > 0
+                ? `${combo ? `From combo \`${combo}\`: ` : 'Members: '}${members.join(', ')}. Chairman: ${chairman}.`
+                : NO_MEMBERS,
+          }
         }
         const list = parseList(tail)
         await $.store.set('members', list.join(', '))
         const claude = list.filter(isClaude)
+        const combo = await setting($, options, 'combo')
         return {
           text:
             `Council members: ${list.join(', ')}.` +
             (claude.length > 0 ? ` ${claude.join(', ')} is a Claude model: it won't check Claude independently.` : '') +
-            (list.length < 2 ? ' Add at least one more for a real council.' : ''),
+            (list.length < 2 ? ' Add at least one more for a real council.' : '') +
+            (combo !== '' ? ` The combo \`${combo}\` still comes first: /council-setup combo none to use these.` : ''),
         }
       }
       case 'chair':
       case 'chairman':
         await $.store.set('chairman', tail)
         return { text: tail === '' ? 'The chairman is the first member again.' : `Chairman: ${tail}.` }
-      case 'auto': {
-        const isOn = rest[0]?.toLowerCase() !== 'off'
-        await $.store.set('auto', isOn)
-        return {
-          text: isOn
-            ? 'Claude will consult the council at big decisions and before calling work done.'
-            : 'Claude will only use the council when you ask (/council ask, or "ask the council").',
-        }
-      }
       case 'ask': {
-        if (tail === '') return { text: 'Usage: /council ask <question>' }
+        // The council alone, on your words: no proposal from Claude, no project context.
+        if (tail === '') return { text: 'Usage: /council-setup ask <question>' }
         void $.ui.open({ id: PANE, title: 'LLM council' }).catch(() => undefined)
         const ran = await convene($, options, { question: tail, context: '', proposal: '' })
         return { text: ran.text }
       }
       default:
-        await $.ui.open({ id: PANE, title: 'LLM council' })
-        return { text: 'Opened the council pane. /council ask <question> starts one; Claude can call it too.' }
+        return {
+          text:
+            'Usage: /council-setup combo <name> | free-combo [create] | members <a, b> | chair <model> | models | ask <question>. ' +
+            'To convene the council with Claude, use /council <question>.',
+        }
     }
-  })
-
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    const auto = await $.store.get('auto').catch(() => undefined)
-    if (auto === false) return composed
-    return { sections: [...composed.sections, { id: 'llm-council:guidance', text: GUIDANCE, scope: 'session' as const }] }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -394,11 +545,11 @@ export const register: Register = (on, options) => {
         {run.seats.length > 0 && (
           <Box flexDirection="column" marginTop={1}>
             <Text dimColor>answer · review · member</Text>
-            {run.seats.map(s => {
+            {run.seats.map((s, i) => {
               const a = seatMark(s.answer)
               const r = seatMark(s.review)
               return (
-                <Box key={`seat-${s.model}`}>
+                <Box key={`seat-${i}`}>
                   <Text color={a.color}>{`  ${a.glyph}      `}</Text>
                   <Text color={r.color}>{`${r.glyph}      `}</Text>
                   <Text>{s.model}</Text>
