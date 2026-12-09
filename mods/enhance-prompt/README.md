@@ -80,6 +80,23 @@ Behind a gateway such as OmniRoute, the tiers map to whatever
 The default is `haiku`, the fastest tier, so point
 `ANTHROPIC_DEFAULT_HAIKU_MODEL` at a quick model.
 
+## The LLM council
+
+With the [`llm-council`](../llm-council) mod installed, the rewrite also asks
+whether your draft needs a second opinion from other models. It does when you
+are:
+
+- choosing between approaches, or deciding a design with real trade-offs;
+- asking for a plan or a change to be checked before you trust it;
+- stuck, with the same problem "fixed" several times;
+- facing a security or data-loss risk.
+
+Then the draft becomes `/council <one specific question>` in the box, and a
+toast says so. It never sends anything: read it, edit it, and send it to
+convene the council, or change it back. Anything you can check by running it
+(tests, builds), small edits and replies are never sent to the council.
+Without `llm-council` installed, the rewrite doesn't know the council exists.
+
 ## How it works
 
 - `hooks/register.tsx` — the `/enhance` command, a `ui.render` hook on
@@ -90,7 +107,8 @@ The default is `haiku`, the fastest tier, so point
 - `hooks/protect.ts` — swaps attachments, links and `@`-mentions for `⟦T1⟧`
   markers and puts them back, appending any the rewrite lost.
 - `hooks/context.ts` — gathers the instruction files, skills, tools and recent
-  conversation, each clipped, each failure survivable.
+  conversation, each clipped, each failure survivable, and finds the
+  `llm-council` skill's command when it's installed.
 - `types/index.d.ts` — the two `$.state` values the button draws from.
 
 The rewrite runs on `haiku` (or the model `/enhance model` chose) at `low`

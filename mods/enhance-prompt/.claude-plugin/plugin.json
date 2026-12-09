@@ -1,6 +1,6 @@
 {
   "name": "enhance-prompt",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "A rainbow ★ Enhance Prompt button in the footer under the prompt box that rewrites your draft into a clearer prompt for you to review and send.",
   "author": { "name": "DubLow Digital" },
   "types": "./types/index.d.ts"

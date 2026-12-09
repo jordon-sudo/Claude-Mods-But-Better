@@ -50,11 +50,33 @@ async function memory($: EngineInterface, paths: readonly string[]): Promise<str
 }
 
 /**
+ * The llm-council skill's slash command, as the person would type it
+ * (`/council`, or `/llm-council:council` where the short name is taken), or
+ * null when that mod isn't installed.
+ */
+export async function findCouncil($: EngineInterface): Promise<string | null> {
+  const commands = await $.command.list().catch(() => [])
+  const skill = commands.find(
+    one => /(^|:)council$/i.test(one.name) && (one.plugin === 'llm-council' || one.name.startsWith('llm-council:')),
+  )
+
+  return skill === undefined ? null : `/${skill.name}`
+}
+
+/**
  * Builds the context block the rewrite is given, as far as each piece can be
  * read. A piece the engine refuses is left out rather than failing the press.
  */
-export async function gatherContext($: EngineInterface): Promise<string> {
+export async function gatherContext($: EngineInterface, council: string | null = null): Promise<string> {
   const parts: string[] = []
+
+  if (council !== null) {
+    parts.push(
+      `<council_skill command="${escape(council)}">Convenes a council of other models through OmniRoute: ` +
+        'each answers the question, all rank every answer blind (Claude\'s own included), and a chairman writes the verdict. ' +
+        'Only the person can run it.</council_skill>',
+    )
+  }
 
   const cwd = await $.session.cwd().catch(() => '')
   if (cwd !== '') parts.push(`<cwd>${escape(cwd)}</cwd>`)

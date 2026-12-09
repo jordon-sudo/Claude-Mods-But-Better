@@ -46,7 +46,9 @@ const engine = (
   answer: string,
   onStoreSet?: (value: unknown) => void,
   models: string[] = [],
+  extra: { commands?: { name: string; description: string; source: string; plugin?: string }[]; prompts?: string[]; toasts?: string[] } = {},
 ) => {
+  on('command.list', () => ({ value: (extra.commands ?? []) as never }))
   on('command.register', () => ({ value: { command: 'enhance' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('store.get', () => ({ value: undefined }))
@@ -63,6 +65,7 @@ const engine = (
   on('tool.list', () => ({ value: [] }))
   on('model.complete', (_, e) => {
     models.push(String(e.model))
+    extra.prompts?.push(String(e.prompt))
 
     return {
     value: {
@@ -83,7 +86,10 @@ const engine = (
 
     return { isFilled: true }
   })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => {
+    extra.toasts?.push(String(e.text))
+    return { value: undefined }
+  })
 }
 
 test('the button reads ★ Enhance Prompt, star first, on every surface', async ($, on) => {
@@ -265,5 +271,36 @@ test('the rewrite runs on haiku', async ($, on) => {
   await ui.press({ key: 'enhance' })
 
   expect(models).toEqual(['haiku'])
+  await ui.unmount()
+})
+
+const COUNCIL = { name: 'llm-council:council', description: 'Convene the LLM council', source: 'plugin', plugin: 'llm-council' }
+
+test('with the council installed, a trade-off draft can become a /council question', async ($, on) => {
+  const prompts: string[] = []
+  const toasts: string[] = []
+  const box = { text: 'should i use a queue or polling for the sync' }
+  engine(on, box, '/llm-council:council Should the sync use a queue or poll every second, given the 40-a-minute NIM limit?', undefined, [], {
+    commands: [COUNCIL],
+    prompts,
+    toasts,
+  })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...FOOTER, surface: 'terminal' })
+  await ui.press({ key: 'enhance' })
+
+  expect(prompts[0]).toContain('<council_skill command="/llm-council:council">')
+  expect(box.text.startsWith('/llm-council:council Should the sync')).toBe(true)
+  expect(toasts.some(t => t.includes('council of other models checks it'))).toBe(true)
+  await ui.unmount()
+})
+
+test('without the council installed, the rewrite is never told about it', async ($, on) => {
+  const prompts: string[] = []
+  engine(on, { text: 'should i use a queue or polling' }, 'Compare a queue and polling for the sync.', undefined, [], { prompts })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...FOOTER, surface: 'terminal' })
+  await ui.press({ key: 'enhance' })
+  expect(prompts[0]).not.toContain('council_skill')
   await ui.unmount()
 })

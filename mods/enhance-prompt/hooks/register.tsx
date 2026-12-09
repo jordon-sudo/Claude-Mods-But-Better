@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import { gatherContext } from './context'
+import { findCouncil, gatherContext } from './context'
 import { protect, restore } from './protect'
 
 /** Which model rewrites the draft, unless `/enhance model` chose another. */
@@ -55,6 +55,14 @@ Rules:
 - Stay concise: a short paragraph, or a few bullets. No preamble, no sign-off.
 - Markers such as ⟦T1⟧ stand for the user's attachments, pasted text, links and @-mentions. Keep every marker exactly as written, once each, where it belongs. Never invent a marker that was not in the draft.
 
+When the context has a <council_skill>, also decide whether the draft needs a second opinion from other models. It does when the user is:
+- choosing between approaches, or deciding a design with real trade-offs;
+- asking for a plan or a change to be checked before they trust it (a review, "is this right", "what did I miss");
+- stuck: the same problem "fixed" several times and still broken, per the recent conversation;
+- facing a security or data-loss risk where being wrong is expensive.
+Then rewrite the draft as that skill's command, exactly as the command attribute gives it, followed by one specific, self-contained question that names what matters (the files, the options, the constraints). Example: \`/council Should the sync use a queue or poll every second, given OmniRoute's 40-calls-a-minute NIM limit?\`
+Never use the council for things checked by running them (tests, builds, "does this work"), for looking something up in the project, for small edits, or for conversational replies. Never use it without a <council_skill> in the context. A draft that already starts with a slash command keeps that command; only sharpen what follows it.
+
 If the draft is already clear and specific, or it is a conversational reply (yes, no, "continue", picking one of the options just offered), change nothing.
 
 Output only the rewritten prompt, or ${KEEP} on its own: no preamble, no quotes, no explanation.`
@@ -99,7 +107,8 @@ const enhanceDraft = async ($: EngineInterface) => {
   await update($, isBusy, () => true)
   try {
     const guarded = protect(box.text)
-    const context = await gatherContext($)
+    const council = await findCouncil($)
+    const context = await gatherContext($, council)
     const model = await chosenModel($)
     const reply = await $.model.complete({
       model,
@@ -146,6 +155,10 @@ const enhanceDraft = async ($: EngineInterface) => {
       $.ui.toast('Could not write the enhanced prompt back; it was left as typed.')
 
       return
+    }
+
+    if (council !== null && restored.text.trimStart().startsWith(`${council} `) && !draft.startsWith(council)) {
+      $.ui.toast(`Enhanced into a ${council} question: the council of other models checks it. Review, then send.`)
     }
 
     if (restored.readded > 0) {
