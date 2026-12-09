@@ -78,23 +78,38 @@ export type CallLogReading = {
   live: LiveCall[]
   last: LastCall | null
   tally: SessionTally
+  /** Requests started in the minute before `now`, in flight or not. */
+  perMinute: number
+  /** Of those, the ones that went to an NVIDIA NIM provider or model. */
+  nvidiaPerMinute: number
 }
+
+/** An NVIDIA NIM provider (`nvidia`, `nvidia-nim`) or model (`nvidia/...`, `nim/...`). */
+export const isNvidia = (provider: string | null | undefined, model?: string | null): boolean =>
+  /nvidia|(^|[^a-z])nim([^a-z]|$)/i.test(provider ?? '') || /nvidia|(^|[^a-z])nim([^a-z]|$)/i.test(model ?? '')
 
 /**
  * Splits OmniRoute's call log into what is in flight, the newest finished
  * request, and the totals since `sinceMs`. A row OmniRoute swept as stale is
  * not in flight any more, whatever its `active` says.
  */
-export const readCallLogs = (body: unknown, sinceMs: number): CallLogReading => {
+export const readCallLogs = (body: unknown, sinceMs: number, now = 0): CallLogReading => {
   const rows = rowsOf(body)
   const live: LiveCall[] = []
   let last: LastCall | null = null
   const tally: SessionTally = { requests: 0, errors: 0, tokensIn: 0, tokensOut: 0 }
+  let perMinute = 0
+  let nvidiaPerMinute = 0
 
   for (const row of rows) {
     const at = timeOf(row.timestamp)
     const tokens = tokensOf(row)
     const isLive = row.active === true && row.stale !== true
+
+    if (now > 0 && at > now - 60_000 && at <= now + 5_000) {
+      perMinute += 1
+      if (isNvidia(str(row.provider), str(row.model) ?? str(row.requestedModel))) nvidiaPerMinute += 1
+    }
 
     if (isLive) {
       live.push({
@@ -139,7 +154,7 @@ export const readCallLogs = (body: unknown, sinceMs: number): CallLogReading => 
   }
 
   live.sort((a, b) => a.startedAt - b.startedAt)
-  return { live, last, tally }
+  return { live, last, tally, perMinute, nvidiaPerMinute }
 }
 
 /**

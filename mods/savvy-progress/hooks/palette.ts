@@ -181,3 +181,13 @@ export const fit = (segs: Seg[], columns: number): Seg[] => {
   while (out.length > 0 && out[out.length - 1]?.text === SEP.text) out.pop()
   return out
 }
+
+/** The NVIDIA NIM budget: requests a minute the mod paces to. */
+export const NIM_PER_MINUTE = 39
+
+/** Calls a minute: green up to 20, orange 21 to 30, red from 31. */
+export const rateTone = (perMinute: number): string =>
+  perMinute >= 31 ? '#e01e1e' : perMinute >= 21 ? '#ff8c00' : '#1fa84f'
+
+/** What the counter is drawn on while an NVIDIA model is in use. */
+export const NIM_HIGHLIGHT = '#ffffff'

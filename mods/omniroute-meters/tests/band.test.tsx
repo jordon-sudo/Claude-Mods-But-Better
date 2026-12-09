@@ -3,7 +3,9 @@ import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { originOf, percentUsedOf, readCallLogs, readProviderLimits, titleFor } from '../hooks/omniroute'
-import { durationTone, fit, lastSegs, plain, providerTone, ttftTone } from '../hooks/palette'
+import { durationTone, fit, lastSegs, plain, providerTone, rateTone, ttftTone } from '../hooks/palette'
+import { MAX_WAIT_MS, NEW_PACER, NIM_GUIDANCE, SPACING_MS, plan } from '../hooks/nim'
+import { isNvidia } from '../hooks/omniroute'
 
 const NOW = 1_700_000_000_000
 const iso = (ms: number) => new Date(ms).toISOString()
@@ -309,4 +311,128 @@ test('a narrow band keeps the route and drops the timings', () => {
   expect(narrow.startsWith('gpt-5 → openai/work')).toBe(true)
   expect(narrow).not.toContain('ttft')
   expect(narrow.length).toBeLessThanOrEqual(22)
+})
+
+// --- NVIDIA NIM budget ----------------------------------------------------
+
+test('NVIDIA providers and models are told apart from the rest', () => {
+  expect(isNvidia('nvidia')).toBe(true)
+  expect(isNvidia('nvidia-nim')).toBe(true)
+  expect(isNvidia('openrouter', 'nvidia/llama-3.1-nemotron-70b-instruct')).toBe(true)
+  expect(isNvidia('nim')).toBe(true)
+  expect(isNvidia('anthropic', 'claude-sonnet-4-5')).toBe(false)
+  expect(isNvidia('animals', 'minimax-m2')).toBe(false)
+})
+
+test('the pacer never lets more than 39 requests into any minute', () => {
+  let pacer = NEW_PACER
+  let now = NOW
+  const sent: number[] = []
+  // A burst of 120 requests, each asked for the moment the last one went.
+  for (let i = 0; i < 120; i += 1) {
+    const p = plan(pacer, now, 0, 60_000)
+    pacer = p.pacer
+    now += p.waitMs
+    sent.push(now)
+  }
+  for (const at of sent) {
+    expect(sent.filter(t => t > at - 60_000 && t <= at).length).toBeLessThanOrEqual(39)
+  }
+  expect(SPACING_MS).toBe(1539)
+})
+
+test('a request is held no longer than the hook can wait', () => {
+  // The minute is full (other clients): wait for its oldest, but not past the cap.
+  const full = { nextSlotAt: NOW, sent: Array.from({ length: 39 }, (_, i) => NOW - 50_000 + i * 100) }
+  const p = plan(full, NOW, 39)
+  expect(p.waitMs).toBe(MAX_WAIT_MS)
+  expect(plan(NEW_PACER, NOW, 0).waitMs).toBe(0)
+})
+
+test('the counter is green to 20, orange to 30, red from 31', () => {
+  expect(rateTone(0)).toBe('#1fa84f')
+  expect(rateTone(20)).toBe('#1fa84f')
+  expect(rateTone(21)).toBe('#ff8c00')
+  expect(rateTone(30)).toBe('#ff8c00')
+  expect(rateTone(31)).toBe('#e01e1e')
+  expect(rateTone(39)).toBe('#e01e1e')
+})
+
+/** `n` NVIDIA requests in the last minute, the newest in flight. */
+const nimRows = (n: number) => [
+  inFlight({ id: 'n0', provider: 'nvidia', model: 'meta/llama-3.3-70b-instruct', connectionId: 'cn' }),
+  ...Array.from({ length: n - 1 }, (_, i) =>
+    done({ id: `n${i + 1}`, provider: 'nvidia', model: 'meta/llama-3.3-70b-instruct', timestamp: iso(NOW - 1000 * (i + 2)) }),
+  ),
+]
+
+test('with an NVIDIA model the counter sits on white, coloured by the count', async ($, on) => {
+  engine(on, { logs: { status: 200, body: nimRows(25) } })
+  await start($)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const counter = collect(await ui.drawn(), 'Text').find(one => textOf(one).includes('NIM'))
+  expect(textOf(counter)).toBe(' NIM 25/39 ')
+  expect(counter?.props?.backgroundColor).toBe('#ffffff')
+  expect(counter?.props?.color).toBe('#ff8c00')
+  await ui.unmount()
+})
+
+test('without one the counter is plain calls a minute, no highlight', async ($, on) => {
+  engine(on, { logs: { status: 200, body: [done(), done({ id: 'r2', timestamp: iso(NOW - 2000) })] } })
+  await start($)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const counter = collect(await ui.drawn(), 'Text').find(one => textOf(one).endsWith('/min'))
+  expect(textOf(counter)).toBe('2/min')
+  expect(counter?.props?.backgroundColor).toBeUndefined()
+  expect(counter?.props?.color).toBe('#1fa84f')
+  await ui.unmount()
+})
+
+test('an NVIDIA route adds the budget to the system prompt, others do not', async ($, on) => {
+  const base = { sections: [{ id: 'intro', text: 'hi', scope: 'shared' as const }] }
+  on('prompt.compose', () => base)
+  const ask = { model: 'claude-sonnet-4-5', promptModel: 'claude-sonnet-4-5', surfaces: ['terminal'] as const, tools: [], outputStyle: null, traits: [] }
+
+  engine(on, { logs: { status: 200, body: [done()] } })
+  await start($)
+  const plainPrompt = await $.prompt.compose(ask as never)
+  expect(plainPrompt.sections.map(one => one.id)).toEqual(['intro'])
+
+  const nim = await $.prompt.compose({ ...ask, model: 'nvidia/llama-3.3-70b-instruct' } as never)
+  const added = nim.sections.find(one => one.id === 'omniroute-meters:nim-budget')
+  expect(added?.text).toBe(NIM_GUIDANCE)
+  expect(added?.scope).toBe('session')
+})
+
+test('back-to-back NIM requests are spaced 1.54s apart; others go at once', async ($, on) => {
+  const sleeps: number[] = []
+  on('clock.sleep', (_, e) => {
+    sleeps.push(e.ms)
+    return { value: undefined }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  // eslint-disable-next-line require-yield
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  engine(on, { logs: { status: 200, body: [done()] } })
+  await start($)
+
+  const step = async (index: number, model: string) => {
+    for await (const _ of $.turn.step({ turnId: 't1', index, model, messageCount: 1 })) {
+      // drain
+    }
+  }
+
+  await step(0, 'claude-sonnet-4-5')
+  await step(1, 'claude-sonnet-4-5')
+  expect(sleeps).toEqual([])
+
+  // The mocked clock stands still, so each NIM request waits a full gap more.
+  await step(2, 'nvidia/llama-3.3-70b-instruct')
+  await step(3, 'nvidia/llama-3.3-70b-instruct')
+  await step(4, 'nvidia/llama-3.3-70b-instruct')
+  expect(sleeps).toEqual([1539, 3078])
 })

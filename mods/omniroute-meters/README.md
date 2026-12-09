@@ -44,6 +44,32 @@ and the timings go first.
   shortened from OmniRoute's window names: `5H`, `7D`, `1D`, `MO`, `MIN`.
 - `REQ`, `ERR` (shown only when there are errors) and `TOK`: totals for the
   requests since this Claude Code session started.
+- **Calls a minute**, right after `TOK`: `12/min`, or ` NIM 12/39 `
+  highlighted on white while an NVIDIA NIM model is in use. The digits are
+  green up to 20, orange from 21 to 30, and red from 31.
+
+## NVIDIA NIM budget: 39 calls a minute
+
+When the session is using an NVIDIA NIM model, the mod keeps model requests
+under 39 a minute. It counts as NVIDIA when OmniRoute routed the latest
+request to an `nvidia` provider, or the model name has `nvidia`/`nim` in it.
+Three things kick in:
+
+1. **The model is told to use as few calls as possible.** A section is added
+   to the system prompt: batch tool calls into one message, combine shell
+   commands, read only what's needed, no subagents, no polling or retries.
+   It is added only while NVIDIA is in use.
+2. **Requests are paced.** Each NIM request is held just long enough that
+   requests go out at least 1.54s apart (60s ÷ 39). At that spacing no
+   60-second window can hold more than 39. When the pacer is holding a
+   request, the status line says `NIM budget: pacing 1.5s`.
+3. **The `nim-budget` skill** has the same rules, for you or the model to
+   use directly (`/nim-budget`).
+
+The 39 a minute is a best effort, not a hard guarantee. Claude Code gives a
+hook at most 10 seconds, so a request is never held longer than about 8
+seconds. If other tools are using the same NIM key and the minute is already
+full, the request goes ahead after that wait instead of stalling.
 
 ## How fast it updates
 
@@ -96,6 +122,8 @@ claude plugin install omniroute-meters@claude-mods-but-better
 - `hooks/omniroute.ts`: pure parsing of OmniRoute's call-log and provider-limits JSON.
 - `hooks/gateway.ts`: finding OmniRoute (URL, key) and reading it.
 - `hooks/palette.ts`: the colour coding and the coloured pieces of a request's line.
+- `hooks/nim.ts`: the NIM pacer and the system-prompt guidance.
+- `skills/nim-budget/SKILL.md`: the same rules as a skill.
 
 `omniroute.ts`, `gateway.ts` and `palette.ts` are kept identical in
 [`savvy-progress`](../savvy-progress), so both mods show the same request

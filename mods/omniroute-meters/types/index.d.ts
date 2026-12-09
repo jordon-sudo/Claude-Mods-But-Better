@@ -88,6 +88,15 @@ export type OmniSnapshot = {
   tally: SessionTally
   /** Quota windows by connection id. */
   quotas: Record<string, QuotaWindow[]>
+  /** The calls-a-minute counter. */
+  rate: CallRate
+}
+
+/** Model requests in the last minute, and whether an NVIDIA NIM model is in use. */
+export type CallRate = {
+  /** NIM requests while one is in use, else all requests. */
+  perMinute: number
+  isNvidia: boolean
 }
 
 declare module 'claude-code' {

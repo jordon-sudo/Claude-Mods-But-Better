@@ -101,9 +101,9 @@ const glyphOf = (status: string): string => {
 }
 
 /** OmniRoute's call log, or the last reading kept when it did not answer. */
-const readOmni = async ($: EngineInterface, held: SavvyOmni): Promise<SavvyOmni> => {
+const readOmni = async ($: EngineInterface, held: SavvyOmni, now: number): Promise<SavvyOmni> => {
   if (gw === null) return NO_OMNI
-  const calls = await readCalls($, gw, sinceMs)
+  const calls = await readCalls($, gw, sinceMs, now)
 
   return {
     reach: calls.reach,
@@ -122,7 +122,7 @@ const take = async ($: EngineInterface): Promise<boolean> => {
   const held = await read($, snapshot)
   const [list, omni] = await Promise.all([
     $.agent.list().catch(() => []),
-    readOmni($, held.omni),
+    readOmni($, held.omni, at),
   ])
 
   const agents: SavvyAgent[] = list

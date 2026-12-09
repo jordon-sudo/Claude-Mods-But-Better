@@ -75,9 +75,10 @@ export async function readCalls(
   $: EngineInterface,
   gw: Gateway,
   sinceMs: number,
+  now = 0,
 ): Promise<{ reach: Reach; reading?: CallLogReading }> {
   const got = await getJson($, gw, callLogsUrl(gw.base, gw.apiKey))
   return got.reach === 'up'
-    ? { reach: 'up', reading: readCallLogs(got.body, sinceMs) }
+    ? { reach: 'up', reading: readCallLogs(got.body, sinceMs, now) }
     : { reach: got.reach }
 }

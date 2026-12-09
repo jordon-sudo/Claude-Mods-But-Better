@@ -4,11 +4,15 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import { getJson, readCalls, resolveGateway } from './gateway'
 import type { Gateway } from './gateway'
 import { glyphFor } from './meter'
-import { DEFAULT_BASE_URL, providerLimitsUrl, readProviderLimits } from './omniroute'
+import { NEW_PACER, NIM_GUIDANCE, plan, sentInLastMinute } from './nim'
+import type { Pacer } from './nim'
+import { DEFAULT_BASE_URL, isNvidia, providerLimitsUrl, readProviderLimits } from './omniroute'
 import {
   FAIR,
   GOOD,
   LIVE,
+  NIM_HIGHLIGHT,
+  NIM_PER_MINUTE,
   POOR,
   TOKENS_IN,
   TOKENS_OUT,
@@ -19,6 +23,7 @@ import {
   lastSegs,
   liveSegs,
   percentTone,
+  rateTone,
 } from './palette'
 import type { Seg } from './palette'
 import type { OmniSnapshot, QuotaWindow } from '../types'
@@ -32,6 +37,7 @@ const EMPTY: OmniSnapshot = {
   last: null,
   tally: { requests: 0, errors: 0, tokensIn: 0, tokensOut: 0 },
   quotas: {},
+  rate: { perMinute: 0, isNvidia: false },
 }
 
 // Change the tag when a field of the snapshot changes: it declines what an
@@ -39,7 +45,7 @@ const EMPTY: OmniSnapshot = {
 const snapshot = atom(
   { plugin: 'omniroute-meters', key: 'snapshot' } as const,
   EMPTY,
-  { shape: 'omni-1' },
+  { shape: 'omni-2' },
 )
 const isHidden = atom({ plugin: 'omniroute-meters', key: 'isHidden' } as const, false)
 
@@ -65,11 +71,18 @@ let isReading = false
 let isReadAgain = false
 let lastKickAt = 0
 let limitsReadAt = 0
+/** The NIM pacer, and whether OmniRoute last routed to NVIDIA or a step named a NIM model. */
+let pacer: Pacer = NEW_PACER
+let routedNvidia = false
+let stepNvidia = false
+let nimSeenPerMinute = 0
+
+const isNimActive = () => routedNvidia || stepNvidia
 
 /** One read of OmniRoute, written to the snapshot, which redraws the band. */
 async function readOnce($: EngineInterface) {
   const now = await $.clock.now()
-  const calls = await readCalls($, gw, sinceMs)
+  const calls = await readCalls($, gw, sinceMs, now)
 
   let quotas: Record<string, QuotaWindow[]> | undefined
   if (calls.reach === 'up' && now - limitsReadAt >= LIMITS_MS) {
@@ -81,6 +94,19 @@ async function readOnce($: EngineInterface) {
   }
 
   const reading = calls.reading
+  if (reading !== undefined) {
+    const routed = reading.live[0] ?? reading.last
+    routedNvidia = routed !== null && routed !== undefined && isNvidia(routed.provider, routed.model)
+    nimSeenPerMinute = reading.nvidiaPerMinute
+  }
+  const nim = isNimActive()
+  const rate = {
+    isNvidia: nim,
+    perMinute: nim
+      ? Math.max(nimSeenPerMinute, sentInLastMinute(pacer, now))
+      : (reading?.perMinute ?? 0),
+  }
+
   await update($, snapshot, held => ({
     at: now,
     reach: calls.reach,
@@ -90,6 +116,7 @@ async function readOnce($: EngineInterface) {
     last: reading?.last ?? held.last,
     tally: reading?.tally ?? held.tally,
     quotas: quotas ?? held.quotas,
+    rate: reading !== undefined || nim ? rate : held.rate,
   }))
 
   return reading !== undefined && reading.live.length > 0
@@ -199,6 +226,39 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // While an NVIDIA NIM model serves the session, the model is told to keep
+  // its calls to a minimum.
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (!isNimActive() && !isNvidia(null, e.model)) return composed
+
+    return {
+      sections: [
+        ...composed.sections,
+        { id: 'omniroute-meters:nim-budget', text: NIM_GUIDANCE, scope: 'session' as const },
+      ],
+    }
+  })
+
+  // And each NIM request is held just long enough to stay under 39 a minute.
+  on('turn.step', async function* ($, e, next) {
+    stepNvidia = isNvidia(null, e.model)
+    if (isNimActive()) {
+      const now = await $.clock.now()
+      const room = Math.max(0, next.budget.remainingMs - 1500)
+      const planned = plan(pacer, now, nimSeenPerMinute, room)
+      pacer = planned.pacer
+      if (planned.waitMs > 0) {
+        await $.ui.status(`NIM budget: pacing ${(planned.waitMs / 1000).toFixed(1)}s`)
+        await $.clock.sleep(planned.waitMs, { signal: next.signal }).catch(() => undefined)
+        await $.ui.status(undefined)
+      }
+      void kick($)
+    }
+
+    return yield* next(e)
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey || (await read($, isHidden))) return next(e)
 
@@ -273,6 +333,15 @@ export const register: Register = (on, options) => {
               <Text color={TOKENS_IN}>↑{fmtTokens(t.tokensIn)}</Text>
               <Text> </Text>
               <Text color={TOKENS_OUT}>↓{fmtTokens(t.tokensOut)}</Text>
+            </Box>
+            <Box key="rate">
+              {snap.rate.isNvidia ? (
+                <Text color={rateTone(snap.rate.perMinute)} backgroundColor={NIM_HIGHLIGHT} bold>
+                  {` NIM ${snap.rate.perMinute}/${NIM_PER_MINUTE} `}
+                </Text>
+              ) : (
+                <Text color={rateTone(snap.rate.perMinute)}>{`${snap.rate.perMinute}/min`}</Text>
+              )}
             </Box>
           </Box>
         )}
