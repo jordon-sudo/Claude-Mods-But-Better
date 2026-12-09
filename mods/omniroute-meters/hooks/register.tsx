@@ -1,12 +1,13 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
+import { buildComboViews, combosUrl, rateLimitsUrl, readCombos, readRateLimits, usageByModel } from './combos'
 import { getJson, readCalls, resolveGateway } from './gateway'
 import type { Gateway } from './gateway'
 import { glyphFor } from './meter'
 import { NEW_PACER, NIM_GUIDANCE, plan, sentInLastMinute } from './nim'
 import type { Pacer } from './nim'
-import { DEFAULT_BASE_URL, isNvidia, providerLimitsUrl, readProviderLimits } from './omniroute'
+import { DEFAULT_BASE_URL, callLogsUrl, isNvidia, providerLimitsUrl, readProviderLimits } from './omniroute'
 import {
   FAIR,
   GOOD,
@@ -18,15 +19,18 @@ import {
   TOKENS_OUT,
   UNKNOWN,
   fit,
+  fmtMs,
   fmtTokens,
   isFailed,
   lastSegs,
   liveSegs,
+  modelTone,
   percentTone,
+  providerTone,
   rateTone,
 } from './palette'
 import type { Seg } from './palette'
-import type { OmniSnapshot, QuotaWindow } from '../types'
+import type { ComboPanel, OmniSnapshot, QuotaWindow, StepHealth } from '../types'
 
 const EMPTY: OmniSnapshot = {
   at: 0,
@@ -48,6 +52,15 @@ const snapshot = atom(
   { shape: 'omni-2' },
 )
 const isHidden = atom({ plugin: 'omniroute-meters', key: 'isHidden' } as const, false)
+const combosPanel = atom(
+  { plugin: 'omniroute-meters', key: 'combos' } as const,
+  { at: 0, reach: 'idle', combos: [] } as ComboPanel,
+  { shape: 'combos-1' },
+)
+
+/** The combos pane, and how often it rereads while open. */
+const PANE = 'omniroute-combos'
+const PANE_MS = 5000
 
 /** While a turn runs or OmniRoute is serving a request: read every second. */
 const FAST_MS = 1000
@@ -78,6 +91,65 @@ let stepNvidia = false
 let nimSeenPerMinute = 0
 
 const isNimActive = () => routedNvidia || stepNvidia
+
+/** Background reads that outlive their session (a reload, the end) fail quietly. */
+const quiet = () => undefined
+
+let paneTicker: Timer | null = null
+let isPaneOpen = false
+let isPaneReading = false
+
+/** Reads the four endpoints the pane lists from, and writes it. */
+async function readCombosPanel($: EngineInterface) {
+  if (isPaneReading) return
+  isPaneReading = true
+  try {
+    const now = await $.clock.now()
+    const [combos, limits, rates, logs] = await Promise.all([
+      getJson($, gw, combosUrl(gw.base)),
+      getJson($, gw, providerLimitsUrl(gw.base)),
+      getJson($, gw, rateLimitsUrl(gw.base)),
+      getJson($, gw, callLogsUrl(gw.base, gw.apiKey)),
+    ])
+    if (combos.reach !== 'up') {
+      await update($, combosPanel, held => ({ ...held, at: now, reach: combos.reach }))
+      return
+    }
+    const snap = await read($, snapshot)
+    const { connections, lockouts } = readRateLimits(rates.body)
+    const views = buildComboViews({
+      combos: readCombos(combos.body),
+      connections,
+      lockouts,
+      quotas: limits.reach === 'up' ? readProviderLimits(limits.body) : snap.quotas,
+      usage: logs.reach === 'up' ? usageByModel(logs.body, sinceMs, now) : [],
+      activeCombo: snap.live[0]?.combo ?? snap.last?.combo ?? null,
+    })
+    await update($, combosPanel, () => ({ at: now, reach: 'up' as const, combos: views }))
+  } finally {
+    isPaneReading = false
+  }
+}
+
+/** Opens the pane, reads it, and keeps it fresh while it stays open. */
+async function openCombos($: EngineInterface) {
+  const opened = await $.ui.open({ id: PANE, title: 'OmniRoute combos' })
+  isPaneOpen = true
+  await readCombosPanel($)
+  paneTicker?.cancel()
+  paneTicker = $.clock.every(PANE_MS, () => {
+    if (isPaneOpen) void readCombosPanel($).catch(quiet)
+  })
+  return opened
+}
+
+const HEALTH: Record<StepHealth, { glyph: string; color: string }> = {
+  ok: { glyph: '●', color: GOOD },
+  near: { glyph: '●', color: FAIR },
+  over: { glyph: '●', color: POOR },
+  locked: { glyph: '✗', color: POOR },
+  unknown: { glyph: '○', color: UNKNOWN },
+}
 
 /** One read of OmniRoute, written to the snapshot, which redraws the band. */
 async function readOnce($: EngineInterface) {
@@ -148,7 +220,7 @@ function pace($: EngineInterface, hasLive: boolean) {
   ticker?.cancel()
   tickerMs = want
   ticker = $.clock.every(want, () => {
-    void readNow($)
+    void readNow($).catch(quiet)
   })
 }
 
@@ -157,14 +229,14 @@ async function kick($: EngineInterface) {
   const now = await $.clock.now()
   if (now - lastKickAt < KICK_GAP_MS) return
   lastKickAt = now
-  void readNow($)
+  void readNow($).catch(quiet)
 }
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'omni',
-      description: 'Show or hide the OmniRoute meters above the prompt',
+      description: 'Show or hide the OmniRoute meters above the prompt; /omni combos lists your combos and their limits',
     })
     gw = await resolveGateway($, options)
     const usage = await $.session.usage().catch(() => undefined)
@@ -175,7 +247,15 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: 'omni' }, async $ => {
+  on('command.run', { command: 'omni' }, async ($, e) => {
+    if (e.args.trim() === 'combos') {
+      const opened = await openCombos($)
+      return {
+        text: opened.isPlaced
+          ? 'OmniRoute combos pane opened.'
+          : 'Could not place the combos pane here (no pane on this surface).',
+      }
+    }
     const hidden = await update($, isHidden, was => !was)
     const snap = await read($, snapshot)
     const where =
@@ -201,13 +281,13 @@ export const register: Register = (on, options) => {
 
   // Each tool call ends one model request and the next one follows it.
   on('tool.call', async ($, e, next) => {
-    void kick($)
+    void kick($).catch(quiet)
     return next(e)
   }).catch(($, e, next) => next(e))
 
   // Raised after each API response: the request OmniRoute just finished.
   on('session.measure', async ($, e, next) => {
-    void kick($)
+    void kick($).catch(quiet)
     return next(e)
   })
 
@@ -215,14 +295,14 @@ export const register: Register = (on, options) => {
     isTurnRunning = false
     limitsReadAt = 0
     lastKickAt = 0
-    void kick($)
+    void kick($).catch(quiet)
     return next(e)
   })
 
   on('turn.abort', async ($, e, next) => {
     isTurnRunning = false
     lastKickAt = 0
-    void kick($)
+    void kick($).catch(quiet)
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -253,10 +333,122 @@ export const register: Register = (on, options) => {
         await $.clock.sleep(planned.waitMs, { signal: next.signal }).catch(() => undefined)
         await $.ui.status(undefined)
       }
-      void kick($)
+      void kick($).catch(quiet)
     }
 
     return yield* next(e)
+  })
+
+  on('ui.close', ($, e, next) => {
+    if (e.id === PANE) {
+      isPaneOpen = false
+      paneTicker?.cancel()
+      paneTicker = null
+    }
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const panel = await read($, combosPanel)
+    const now = (await read($, snapshot)).at
+
+    if (panel.reach !== 'up') {
+      return (
+        <Box flexDirection="column">
+          <Text color={panel.reach === 'auth' ? FAIR : panel.reach === 'idle' ? UNKNOWN : POOR}>
+            {panel.reach === 'idle'
+              ? 'Reading OmniRoute…'
+              : panel.reach === 'auth'
+                ? 'OmniRoute wants a manage-scope API key: /config → omniroute-meters'
+                : `OmniRoute not answering at ${gw.base}`}
+          </Text>
+        </Box>
+      )
+    }
+
+    const steps = panel.combos.flatMap(c => c.steps)
+    const near = steps.filter(one => one.health === 'near').length
+    const over = steps.filter(one => one.health === 'over' || one.health === 'locked').length
+    const age = Math.max(0, now - panel.at)
+
+    return (
+      <Box flexDirection="column">
+        <Box key="head">
+          <Text bold>Combos </Text>
+          {over > 0 && <Text color={POOR}>{`· ${over} at a limit `}</Text>}
+          {near > 0 && <Text color={FAIR}>{`· ${near} near a limit `}</Text>}
+          {over === 0 && near === 0 && steps.length > 0 && <Text color={GOOD}>· all clear </Text>}
+          <Text dimColor>{`· updated ${age < 2000 ? 'now' : `${fmtMs(age)} ago`}`}</Text>
+        </Box>
+        <Text dimColor>● fine  ● 60%+  ● 85%+  ✗ locked  ○ no limit data</Text>
+        {panel.combos.length === 0 && <Text dimColor>No combos in OmniRoute.</Text>}
+        {panel.combos.map(combo => (
+          <Box key={`c-${combo.name}`} flexDirection="column" marginTop={1}>
+            <Box>
+              <Text bold color={combo.isActive ? LIVE : undefined}>{combo.name}</Text>
+              {combo.isActive && <Text color={LIVE}> ● in use</Text>}
+            </Box>
+            {combo.steps.length === 0 && <Text dimColor>  (no models)</Text>}
+            {combo.steps.map(step => {
+              const mark = HEALTH[step.health]
+              return (
+                <Box key={`s-${combo.name}-${step.id}`} flexDirection="column">
+                  <Box>
+                    <Text color={mark.color}>{`  ${mark.glyph} `}</Text>
+                    <Text bold color={step.kind === 'combo-ref' ? undefined : modelTone(step.title)}>
+                      {step.title}
+                    </Text>
+                    {step.provider !== null && step.kind === 'model' && (
+                      <Text color={providerTone(step.provider)}>{`  ${step.provider}`}</Text>
+                    )}
+                    {step.kind !== 'combo-ref' && (
+                      <Box>
+                        <Text dimColor>{'  · '}</Text>
+                        {step.isNvidia ? (
+                          <Text color={rateTone(step.perMinute)} backgroundColor={NIM_HIGHLIGHT} bold>
+                            {` NIM ${step.perMinute}/${NIM_PER_MINUTE} `}
+                          </Text>
+                        ) : (
+                          <Text color={rateTone(step.perMinute)}>{`${step.perMinute}/min`}</Text>
+                        )}
+                        <Text dimColor>{` · ${step.calls} calls · `}</Text>
+                        <Text color={TOKENS_IN}>↑{fmtTokens(step.tokensIn)}</Text>
+                        <Text> </Text>
+                        <Text color={TOKENS_OUT}>↓{fmtTokens(step.tokensOut)}</Text>
+                        {step.errors > 0 && <Text color={POOR}>{` · ${step.errors} errors`}</Text>}
+                      </Box>
+                    )}
+                  </Box>
+                  {step.locked !== null && (
+                    <Text color={POOR}>
+                      {`      locked out: ${step.locked.reason}, ${fmtMs(step.locked.remainingMs)} left`}
+                    </Text>
+                  )}
+                  {step.kind !== 'combo-ref' && step.accounts.length === 0 && (
+                    <Text dimColor>      no account limits known</Text>
+                  )}
+                  {step.accounts.map(acct => (
+                    <Box key={`a-${combo.name}-${step.id}-${acct.connectionId}`}>
+                      <Text dimColor>{`      ${acct.name}  `}</Text>
+                      {acct.windows.length === 0 && <Text dimColor>no quota data </Text>}
+                      {acct.windows.map(w => (
+                        <Text key={`w-${w.key}`} color={percentTone(w.percent)}>
+                          {`${w.title} ${glyphFor(w.percent / 100)} ${Math.round(w.percent)}%  `}
+                        </Text>
+                      ))}
+                      {(acct.running > 0 || acct.queued > 0) && (
+                        <Text dimColor>{`· ${acct.running} running · ${acct.queued} queued`}</Text>
+                      )}
+                    </Box>
+                  ))}
+                </Box>
+              )
+            })}
+          </Box>
+        ))}
+      </Box>
+    )
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -266,7 +458,7 @@ export const register: Register = (on, options) => {
     // Not pointed at OmniRoute and nothing on the default port: stay out of the way.
     if (snap.reach === 'idle' || (snap.reach === 'down' && !snap.isConfigured)) return next(e)
 
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const columns = Math.max(24, e.props.bodyColumns)
     const draw = (segs: Seg[]) =>
       segs.map((s, i) => (
@@ -343,6 +535,7 @@ export const register: Register = (on, options) => {
                 <Text color={rateTone(snap.rate.perMinute)}>{`${snap.rate.perMinute}/min`}</Text>
               )}
             </Box>
+            <Button key="combos" label="Combos" hotkey="c" dimColor onPress={() => openCombos($)} />
           </Box>
         )}
       </Box>

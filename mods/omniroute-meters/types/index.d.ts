@@ -99,11 +99,65 @@ export type CallRate = {
   isNvidia: boolean
 }
 
+/** One account a combo step can be served by, with its limits. */
+export type StepAccount = {
+  connectionId: string
+  name: string
+  /** Its quota windows, fullest-first after 5H and 7D; empty when OmniRoute has none. */
+  windows: QuotaWindow[]
+  /** Requests OmniRoute is running and queueing on it right now. */
+  running: number
+  queued: number
+}
+
+/** - `ok`: limits known and comfortable. - `near`: a limit at 60% or more.
+ *  - `over`: a limit at 85% or more. - `locked`: OmniRoute locked the model out.
+ *  - `unknown`: no limit data for it. */
+export type StepHealth = 'ok' | 'near' | 'over' | 'locked' | 'unknown'
+
+/** One model of a combo, as the pane lists it. */
+export type StepView = {
+  id: string
+  /** `model`, `provider/*` for a wildcard, or `→ combo` for a nested combo. */
+  title: string
+  kind: 'model' | 'wildcard' | 'combo-ref'
+  provider: string | null
+  /** Requests to it in the last minute and since the session started. */
+  perMinute: number
+  calls: number
+  errors: number
+  tokensIn: number
+  tokensOut: number
+  isNvidia: boolean
+  accounts: StepAccount[]
+  /** Why and for how long OmniRoute locked it out, when it did. */
+  locked: { reason: string; remainingMs: number } | null
+  /** Its fullest quota window, 0 to 100, or null without any. */
+  worstPercent: number | null
+  health: StepHealth
+}
+
+export type ComboView = {
+  name: string
+  /** Whether the newest request was routed through it. */
+  isActive: boolean
+  steps: StepView[]
+}
+
+/** What the combos pane draws. */
+export type ComboPanel = {
+  /** When it was read, in milliseconds since the epoch; 0 before the first read. */
+  at: number
+  reach: Reach
+  combos: ComboView[]
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'omniroute-meters': {
       snapshot: Shaped<OmniSnapshot>
       isHidden: boolean
+      combos: Shaped<ComboPanel>
     }
   }
 }

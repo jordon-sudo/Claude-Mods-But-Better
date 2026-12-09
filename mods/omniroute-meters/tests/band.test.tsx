@@ -6,6 +6,7 @@ import { originOf, percentUsedOf, readCallLogs, readProviderLimits, titleFor } f
 import { durationTone, fit, lastSegs, plain, providerTone, rateTone, ttftTone } from '../hooks/palette'
 import { MAX_WAIT_MS, NEW_PACER, NIM_GUIDANCE, SPACING_MS, plan } from '../hooks/nim'
 import { isNvidia } from '../hooks/omniroute'
+import { buildComboViews, readCombos, readRateLimits, usageByModel } from '../hooks/combos'
 
 const NOW = 1_700_000_000_000
 const iso = (ms: number) => new Date(ms).toISOString()
@@ -75,8 +76,13 @@ const LIMITS = {
 type Answer = { status: number; body?: unknown }
 
 /** Nothing sits beneath the plugin: each hook here stands for the engine. */
-const engine = (on: On, answers: { logs: Answer; limits?: Answer }, seen: string[] = []) => {
+const engine = (
+  on: On,
+  answers: { logs: Answer; limits?: Answer; combos?: Answer; rates?: Answer },
+  seen: string[] = [],
+) => {
   on('clock.now', () => ({ value: NOW }))
+  on('clock.every', () => ({ value: undefined }))
   on('command.register', () => ({ value: { command: 'omni' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.usage', () => ({
@@ -87,7 +93,13 @@ const engine = (on: On, answers: { logs: Answer; limits?: Answer }, seen: string
   )
   on('http.fetch', (_, e) => {
     seen.push(e.url)
-    const a = e.url.includes('provider-limits') ? (answers.limits ?? { status: 200, body: { caches: {} } }) : answers.logs
+    const a = e.url.includes('provider-limits')
+      ? (answers.limits ?? { status: 200, body: { caches: {} } })
+      : e.url.includes('/api/combos')
+        ? (answers.combos ?? { status: 200, body: { combos: [] } })
+        : e.url.includes('/api/rate-limits')
+          ? (answers.rates ?? { status: 200, body: { connections: [], lockouts: [] } })
+          : answers.logs
     return {
       value: {
         status: a.status,
@@ -435,4 +447,139 @@ test('back-to-back NIM requests are spaced 1.54s apart; others go at once', asyn
   await step(3, 'nvidia/llama-3.3-70b-instruct')
   await step(4, 'nvidia/llama-3.3-70b-instruct')
   expect(sleeps).toEqual([1539, 3078])
+})
+
+// --- the combos pane --------------------------------------------------------
+
+const COMBOS = {
+  combos: [
+    {
+      name: 'fast-free',
+      models: [
+        { id: 's1', kind: 'model', model: 'anthropic/claude-sonnet-4-5-20250929', weight: 1 },
+        { id: 's2', kind: 'model', model: 'meta/llama-3.3-70b-instruct', providerId: 'nvidia', weight: 1 },
+        { id: 's3', kind: 'model', model: 'gemini-cli/gemini-2.5-pro', weight: 1 },
+        { id: 's4', kind: 'combo-ref', comboName: 'backup', weight: 1 },
+      ],
+    },
+    { name: 'backup', models: ['openrouter/deepseek-chat'] },
+  ],
+}
+
+const RATES = {
+  connections: [
+    { connectionId: 'c1', provider: 'anthropic', name: 'work', running: 1, queued: 0 },
+    { connectionId: 'cn', provider: 'nvidia', name: 'nim-key', running: 0, queued: 2 },
+    { connectionId: 'c2', provider: 'gemini-cli', name: 'personal', running: 0, queued: 0 },
+  ],
+  lockouts: [{ provider: 'gemini-cli', connectionId: 'c2', model: 'gemini-2.5-pro', reason: 'rate_limit', remainingMs: 120_000 }],
+}
+
+const COMBO_LIMITS = {
+  caches: {
+    c1: { quotas: { session: { remainingPercentage: 10 }, weekly: { remainingPercentage: 70 } } },
+  },
+}
+
+const comboLogs = [
+  done({ comboName: 'fast-free' }),
+  ...Array.from({ length: 24 }, (_, i) =>
+    done({ id: `n${i}`, provider: 'nvidia', model: 'meta/llama-3.3-70b-instruct', connectionId: 'cn', comboName: 'fast-free', timestamp: iso(NOW - 1000 * (i + 1)) }),
+  ),
+]
+
+test('combo steps read in each of OmniRoute\'s forms', () => {
+  const [fast, backup] = readCombos(COMBOS)
+  expect(fast?.steps.map(one => [one.kind, one.provider, one.model])).toEqual([
+    ['model', 'anthropic', 'claude-sonnet-4-5-20250929'],
+    ['model', 'nvidia', 'meta/llama-3.3-70b-instruct'],
+    ['model', 'gemini-cli', 'gemini-2.5-pro'],
+    ['combo-ref', null, 'backup'],
+  ])
+  expect(backup?.steps[0]?.provider).toBe('openrouter')
+})
+
+test('each step gets its accounts, usage, lockout and health', () => {
+  const { connections, lockouts } = readRateLimits(RATES)
+  const views = buildComboViews({
+    combos: readCombos(COMBOS),
+    connections,
+    lockouts,
+    quotas: readProviderLimits(COMBO_LIMITS),
+    usage: usageByModel(comboLogs, NOW - 600_000, NOW),
+    activeCombo: 'fast-free',
+  })
+  const [fast] = views
+  expect(fast?.isActive).toBe(true)
+  const [claude, nim, gemini, ref] = fast?.steps ?? []
+
+  // 90% of the five-hour window used: at a limit.
+  expect(claude?.accounts[0]?.name).toBe('work')
+  expect(claude?.worstPercent).toBe(90)
+  expect(claude?.health).toBe('over')
+  expect(claude?.calls).toBe(1)
+
+  // 24 NIM calls in the last minute: orange territory, near the 39 budget.
+  expect(nim?.isNvidia).toBe(true)
+  expect(nim?.perMinute).toBe(24)
+  expect(nim?.health).toBe('near')
+  expect(nim?.accounts[0]?.queued).toBe(2)
+
+  expect(gemini?.locked?.reason).toBe('rate_limit')
+  expect(gemini?.health).toBe('locked')
+  expect(ref?.title).toBe('→ backup')
+})
+
+test('the band has a Combos button that opens the pane', async ($, on) => {
+  const opened: string[] = []
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
+  engine(on, { logs: { status: 200, body: [done()] }, combos: { status: 200, body: COMBOS }, rates: { status: 200, body: RATES } })
+  await start($)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'combos' } as never)
+  expect(opened).toEqual(['omniroute-combos'])
+  await ui.unmount()
+})
+
+const COMBO_PANE = {
+  plugin: 'omniroute-meters',
+  component: 'Pane',
+  requestId: 'omniroute-combos',
+  props: { title: 'OmniRoute combos', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+} as const
+
+test('the pane lists every combo model with its usage and limits', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  engine(on, {
+    logs: { status: 200, body: comboLogs },
+    limits: { status: 200, body: COMBO_LIMITS },
+    combos: { status: 200, body: COMBOS },
+    rates: { status: 200, body: RATES },
+  })
+  await start($)
+  const ran = await $.command.run({ ...RUN, args: 'combos' })
+  expect(ran.text).toMatch(/combos pane opened/)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...COMBO_PANE, surface })
+    const drawn = await ui.drawn()
+    const shown = textOf(drawn)
+
+    expect(shown).toContain('fast-free')
+    expect(shown).toContain('● in use')
+    expect(shown).toContain('claude-sonnet-4-5-20250929')
+    expect(shown).toContain('5H ● 90%')
+    expect(shown).toContain(' NIM 24/39 ')
+    expect(shown).toContain('locked out: rate_limit, 2m 00s left')
+    expect(shown).toContain('→ backup')
+    expect(shown).toContain('deepseek-chat')
+    expect(shown).toContain('at a limit')
+    const nim = collect(drawn, 'Text').find(one => textOf(one) === ' NIM 24/39 ')
+    expect(nim?.props?.backgroundColor).toBe('#ffffff')
+    await ui.unmount()
+  }
 })

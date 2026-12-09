@@ -71,6 +71,45 @@ hook at most 10 seconds, so a request is never held longer than about 8
 seconds. If other tools are using the same NIM key and the minute is already
 full, the request goes ahead after that wait instead of stalling.
 
+## The combos pane
+
+Press **Combos** at the end of the meters row (or `c` while the band has
+focus), or run `/omni combos`. A pane opens beside the chat listing every
+OmniRoute combo, with the one routing your requests first and marked
+`● in use`. Every model in each combo gets a row:
+
+```
+Combos · 1 at a limit · 1 near a limit · updated now
+fast-free ● in use
+  ● claude-sonnet-4-5    anthropic  · 1/min · 1 calls · ↑12k ↓420
+      work  5H ● 90%  7D ◔ 30%  · 1 running · 0 queued
+  ● meta/llama-3.3-70b   nvidia  ·  NIM 24/39  · 24 calls · ↑295k ↓10k
+      nim-key  no quota data · 0 running · 2 queued
+  ✗ gemini-2.5-pro       gemini-cli  · 0/min · 0 calls · ↑0 ↓0
+      locked out: rate_limit, 2m 00s left
+  ○ → backup
+```
+
+- **The dot shows how close the model is to a limit:** green means fine,
+  amber means a quota window is at 60% or more (or 21+ NIM calls a minute),
+  red means 85% or more (or 31+ NIM calls a minute), `✗` means OmniRoute has
+  locked the model out, and grey `○` means OmniRoute has no limit data for it.
+- **Usage:** calls in the last minute (the NIM counter on white for NVIDIA
+  models), calls this session, tokens in and out, and errors.
+- **Limits:** one line per account the model can use, with its quota windows
+  as meters plus what OmniRoute is running and queueing on it right now. A
+  lockout shows its reason and how long it has left.
+- A nested combo shows as `→ name`, and its own models are listed under that
+  combo.
+
+The pane re-reads every 5 seconds while it's open and stops when you close
+it. It reads `GET /api/combos` and `GET /api/rate-limits` (for accounts,
+running/queued counts and lockouts), on top of the two endpoints below.
+
+A combo step is matched to call-log rows by model name. When the step's
+provider prefix is an alias rather than a real provider id (e.g. `gc/`),
+the provider is left out of the match.
+
 ## How fast it updates
 
 It reads OmniRoute's own dashboard API, which is the same data the
@@ -105,6 +144,7 @@ Settings, in `/config` → omniroute-meters:
 | Command | What it does |
 | --- | --- |
 | `/omni` | Hides the band, or shows it again |
+| `/omni combos` | Opens the combos pane |
 
 ## Install
 
@@ -123,6 +163,7 @@ claude plugin install omniroute-meters@claude-mods-but-better
 - `hooks/gateway.ts`: finding OmniRoute (URL, key) and reading it.
 - `hooks/palette.ts`: the colour coding and the coloured pieces of a request's line.
 - `hooks/nim.ts`: the NIM pacer and the system-prompt guidance.
+- `hooks/combos.ts`: reads combos, accounts, lockouts and per-model usage into the pane's rows.
 - `skills/nim-budget/SKILL.md`: the same rules as a skill.
 
 `omniroute.ts`, `gateway.ts` and `palette.ts` are kept identical in
