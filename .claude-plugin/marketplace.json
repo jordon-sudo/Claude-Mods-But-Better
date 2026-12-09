@@ -23,6 +23,10 @@
     {
       "name": "omniroute-meters",
       "source": "./mods/omniroute-meters"
+    },
+    {
+      "name": "llm-council",
+      "source": "./mods/llm-council"
     }
   ]
 }

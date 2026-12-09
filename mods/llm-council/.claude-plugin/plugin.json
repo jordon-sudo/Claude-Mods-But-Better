@@ -1,0 +1,33 @@
+{
+  "name": "llm-council",
+  "version": "0.1.0",
+  "description": "An LLM council through OmniRoute: other models answer the same question, rank every answer blind (Claude's own proposal included), and a chairman model writes the verdict, so Claude Code isn't only checking its own work.",
+  "author": { "name": "jordon-sudo" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "baseUrl": {
+      "type": "string",
+      "title": "OmniRoute URL",
+      "description": "Where OmniRoute answers, e.g. http://localhost:20128. Empty: taken from ANTHROPIC_BASE_URL, else http://localhost:20128.",
+      "default": ""
+    },
+    "token": {
+      "type": "string",
+      "title": "OmniRoute API key",
+      "sensitive": true,
+      "description": "Optional: an OmniRoute API key, sent as a Bearer token to OmniRoute only. Empty: the key Claude Code already sends to OmniRoute is reused, when the URL above is that same gateway."
+    },
+    "members": {
+      "type": "string",
+      "title": "Council members",
+      "description": "OmniRoute model ids or combo names, comma-separated, e.g. nvidia/qwen3-coder-480b, gemini/gemini-2.5-pro, grok-cli/grok-4.7. /council members changes this for you.",
+      "default": ""
+    },
+    "chairman": {
+      "type": "string",
+      "title": "Chairman",
+      "description": "The model that writes the final verdict. Empty: the first member.",
+      "default": ""
+    }
+  }
+}
