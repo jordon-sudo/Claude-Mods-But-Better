@@ -1,0 +1,27 @@
+{
+  "name": "omniroute-meters",
+  "version": "0.1.0",
+  "description": "Live OmniRoute activity in the band above the prompt: the request in flight, where it was routed, its tokens, and the routed account's quota windows as Unicode meters.",
+  "author": { "name": "jordon-sudo" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "baseUrl": {
+      "type": "string",
+      "title": "OmniRoute URL",
+      "description": "Where OmniRoute's dashboard API answers, e.g. http://localhost:20128. Empty: taken from ANTHROPIC_BASE_URL, else http://localhost:20128.",
+      "default": ""
+    },
+    "token": {
+      "type": "string",
+      "title": "OmniRoute API key",
+      "sensitive": true,
+      "description": "Optional: a manage-scope OmniRoute API key, sent as a Bearer token to OmniRoute only. Needed only when OmniRoute's dashboard login is on. Empty: the key Claude Code already sends to OmniRoute is reused, when the URL above is that same gateway."
+    },
+    "apiKeyFilter": {
+      "type": "string",
+      "title": "Only this API key",
+      "description": "Optional: show only requests made with this OmniRoute API key name, so other tools using the same gateway stay out of the band. Empty: every request since this session started.",
+      "default": ""
+    }
+  }
+}

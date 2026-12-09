@@ -1,0 +1,106 @@
+# OmniRoute Meters
+
+A Claude Code mod for when Claude Code runs through
+[OmniRoute](https://github.com/diegosouzapw/OmniRoute). It shows what OmniRoute
+is doing in the band right above the prompt, using the meters idea from
+DubLow's [`usage-rings`](https://github.com/DubLow-Digital/Dublow_Claude_Mods/tree/main/mods/usage-rings):
+
+```
+⇄ ● gemini-2.5-pro → gemini-cli/personal · combo fast-free · ↑9.0k ↓312 · 3.1s
+1D ● 90%   REQ 14   TOK ↑1.2M ↓40k
+```
+
+**Row one is the request.**
+
+- `●` (Claude orange): a request OmniRoute is serving right now. Shows the
+  model it went to, the provider and account it was routed to, the combo if
+  one routed it, live tokens and how long it has been running. If more than
+  one is running, it says `+n more`.
+- `✓` (green): no request is running, so it shows the newest finished one,
+  with its duration and time to first token.
+- `✗` (red): the newest request failed. Shows the HTTP status and
+  OmniRoute's error summary.
+
+**Row two is the meters.**
+
+- The quota windows of the account that request went to, drawn the same way
+  as `usage-rings`: a title, a circle filled to the nearest quarter, and the
+  exact percent. Green under 60%, amber up to 85%, red above that. Titles are
+  shortened from OmniRoute's window names: `5H`, `7D`, `1D`, `MO`, `MIN`.
+- `REQ`, `ERR` (shown only when there are errors) and `TOK`: totals for the
+  requests since this Claude Code session started.
+
+## How fast it updates
+
+It reads OmniRoute's own dashboard API, which is the same data the
+OmniRoute logs page shows:
+
+| Endpoint | What it gives the band |
+| --- | --- |
+| `GET /api/usage/call-logs` | Requests in flight (with live token counts), recent finished requests |
+| `GET /api/usage/provider-limits` | Each connection's quota windows (read every 20s at most, since OmniRoute caches them) |
+
+It reads right away whenever something means a request just started or
+ended: the turn starts, a tool runs, an API response arrives
+(`session.measure`), or the turn ends. While a turn is running it also reads
+once a second. Between turns it drops to once every 15 seconds.
+All requests go to your own OmniRoute and nowhere else.
+
+## Setup
+
+The band finds OmniRoute on its own when Claude Code is already pointed at
+it (`ANTHROPIC_BASE_URL=http://localhost:20128/v1`, which
+`omniroute setup-claude-code` sets). Otherwise it tries
+`http://localhost:20128`, and if nothing answers there it shows nothing.
+
+Settings, in `/config` → omniroute-meters:
+
+| Option | When you need it |
+| --- | --- |
+| OmniRoute URL | Only if OmniRoute is somewhere other than `ANTHROPIC_BASE_URL` or `localhost:20128` |
+| OmniRoute API key | Only if dashboard login is on and the band says `wants a manage-scope API key`. If you leave it empty, the band reuses the key Claude Code already sends to OmniRoute, and only when the URL is that same gateway |
+| Only this API key | If other tools share the gateway, enter the name of Claude Code's OmniRoute API key here so only its requests show |
+
+| Command | What it does |
+| --- | --- |
+| `/omni` | Hides the band, or shows it again |
+
+## Install
+
+```bash
+claude plugin marketplace add jordon-sudo/Claude-Mods-But-Better
+```
+
+```bash
+claude plugin install omniroute-meters@claude-mods-but-better
+```
+
+## Files
+
+- `hooks/register.tsx`: the poller, the hooks that trigger reads, and the band itself.
+- `hooks/omniroute.ts`: pure parsing of OmniRoute's call-log and provider-limits JSON.
+- `hooks/meter.ts`: the quarter-circle glyphs, from `usage-rings`.
+- `types/index.d.ts`: the snapshot the band draws from.
+
+## Limits
+
+- `REQ` and `TOK` are counted from the newest 200 call-log rows, so a very
+  long session can show less than the true total.
+- Without the API-key filter, anything else using the same OmniRoute during
+  the session is counted too.
+- A quota meter only appears for providers where OmniRoute can fetch limits.
+  Other providers show only `REQ`/`TOK`.
+
+## Developing it
+
+```bash
+claude plugin validate mods/omniroute-meters
+```
+
+```bash
+claude plugin test mods/omniroute-meters
+```
+
+```bash
+claude --plugin-dir mods/omniroute-meters
+```

@@ -19,6 +19,10 @@
     {
       "name": "i-have-adhd",
       "source": "./mods/i-have-adhd"
+    },
+    {
+      "name": "omniroute-meters",
+      "source": "./mods/omniroute-meters"
     }
   ]
 }
