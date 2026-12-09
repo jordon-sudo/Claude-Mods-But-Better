@@ -1,16 +1,27 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
+import { getJson, readCalls, resolveGateway } from './gateway'
+import type { Gateway } from './gateway'
 import { glyphFor } from './meter'
+import { DEFAULT_BASE_URL, providerLimitsUrl, readProviderLimits } from './omniroute'
 import {
-  DEFAULT_BASE_URL,
-  callLogsUrl,
-  originOf,
-  providerLimitsUrl,
-  readCallLogs,
-  readProviderLimits,
-} from './omniroute'
-import type { OmniSnapshot, QuotaWindow, Reach } from '../types'
+  FAIR,
+  GOOD,
+  LIVE,
+  POOR,
+  TOKENS_IN,
+  TOKENS_OUT,
+  UNKNOWN,
+  fit,
+  fmtTokens,
+  isFailed,
+  lastSegs,
+  liveSegs,
+  percentTone,
+} from './palette'
+import type { Seg } from './palette'
+import type { OmniSnapshot, QuotaWindow } from '../types'
 
 const EMPTY: OmniSnapshot = {
   at: 0,
@@ -40,24 +51,12 @@ const IDLE_MS = 15_000
 const LIMITS_MS = 20_000
 /** Events closer together than this share one read. */
 const KICK_GAP_MS = 250
-/** Localhost answers fast; a dead gateway must not hold the band. */
-const TIMEOUT_MS = 3000
-
-/** Colours: the same scale as usage-rings. */
-const GOOD = '#2ec4b6'
-const FAIR = '#ffd60a'
-const POOR = '#ff3b3b'
-const UNKNOWN = '#6b6b6b'
-
-const tone = (percent: number): string => (percent >= 85 ? POOR : percent >= 60 ? FAIR : GOOD)
 
 /**
- * Where to read and with what key. Module state: a reload starts it over and
- * the next `session.start` fills it in again.
+ * Module state: a reload starts it over and the next `session.start` fills
+ * it in again.
  */
-type Target = { base: string; token: string | undefined; apiKey: string; isConfigured: boolean }
-let target: Target = { base: DEFAULT_BASE_URL, token: undefined, apiKey: '', isConfigured: false }
-
+let gw: Gateway = { base: DEFAULT_BASE_URL, token: undefined, apiKey: '', isConfigured: false }
 let sinceMs = 0
 let ticker: Timer | null = null
 let tickerMs = 0
@@ -67,101 +66,26 @@ let isReadAgain = false
 let lastKickAt = 0
 let limitsReadAt = 0
 
-/** `96.4k`, `1.2M`, `820`. */
-const fmtTokens = (n: number): string => {
-  if (!Number.isFinite(n) || n <= 0) return '0'
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 10_000) return `${Math.round(n / 1000)}k`
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
-  return `${Math.round(n)}`
-}
-
-/** `850ms`, `4.2s`, `1m 04s`. */
-const fmtMs = (ms: number): string => {
-  if (!Number.isFinite(ms) || ms < 0) return '—'
-  if (ms < 1000) return `${Math.round(ms)}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
-  const s = Math.round(ms / 1000)
-  return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`
-}
-
-const oneLine = (text: string, max: number): string => {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length > max ? `${flat.slice(0, Math.max(1, max - 1))}…` : flat
-}
-
-/** `claude-sonnet-4-5-20250929` reads better as `claude-sonnet-4-5`. */
-const shortModel = (model: string): string =>
-  model.replace(/^[a-z0-9-]+\//i, '').replace(/-\d{8}$/, '')
-
-const route = (provider: string, account: string): string =>
-  account && account !== 'unknown' && account !== provider ? `${provider}/${account}` : provider
-
-/** Works out the URL and key from the options and Claude Code's own environment. */
-async function resolveTarget($: EngineInterface, options: Readonly<Record<string, unknown>>) {
-  const optBase = typeof options.baseUrl === 'string' ? originOf(options.baseUrl) : undefined
-  const envBase = originOf(await $.env.get('ANTHROPIC_BASE_URL').catch(() => undefined))
-  const base = optBase ?? envBase ?? DEFAULT_BASE_URL
-
-  let token = typeof options.token === 'string' && options.token ? options.token : undefined
-  // The key Claude Code already sends to OmniRoute goes back to that same
-  // gateway only, never to another URL.
-  if (token === undefined && envBase !== undefined && envBase === base) {
-    token =
-      (await $.env.get('ANTHROPIC_AUTH_TOKEN').catch(() => undefined)) ||
-      (await $.env.get('ANTHROPIC_API_KEY').catch(() => undefined)) ||
-      undefined
-  }
-
-  target = {
-    base,
-    token,
-    apiKey: typeof options.apiKeyFilter === 'string' ? options.apiKeyFilter.trim() : '',
-    isConfigured: optBase !== undefined || envBase !== undefined,
-  }
-}
-
-type Got = { reach: Reach; body?: unknown }
-
-async function getJson($: EngineInterface, url: string): Promise<Got> {
-  try {
-    const res = await $.http.fetch(url, {
-      method: 'GET',
-      headers: {
-        accept: 'application/json',
-        ...(target.token ? { authorization: `Bearer ${target.token}` } : {}),
-      },
-      timeoutMs: TIMEOUT_MS,
-    })
-    if (res.status === 401 || res.status === 403) return { reach: 'auth' }
-    if (!res.ok) return { reach: 'down' }
-    return { reach: 'up', body: JSON.parse(res.text) as unknown }
-  } catch {
-    return { reach: 'down' }
-  }
-}
-
 /** One read of OmniRoute, written to the snapshot, which redraws the band. */
 async function readOnce($: EngineInterface) {
   const now = await $.clock.now()
-  const logs = await getJson($, callLogsUrl(target.base, target.apiKey))
+  const calls = await readCalls($, gw, sinceMs)
 
   let quotas: Record<string, QuotaWindow[]> | undefined
-  if (logs.reach === 'up' && now - limitsReadAt >= LIMITS_MS) {
-    const limits = await getJson($, providerLimitsUrl(target.base))
+  if (calls.reach === 'up' && now - limitsReadAt >= LIMITS_MS) {
+    const limits = await getJson($, gw, providerLimitsUrl(gw.base))
     if (limits.reach === 'up') {
       quotas = readProviderLimits(limits.body)
       limitsReadAt = now
     }
   }
 
-  const reading = logs.reach === 'up' ? readCallLogs(logs.body, sinceMs) : undefined
-
+  const reading = calls.reading
   await update($, snapshot, held => ({
     at: now,
-    reach: logs.reach,
-    baseUrl: target.base,
-    isConfigured: target.isConfigured,
+    reach: calls.reach,
+    baseUrl: gw.base,
+    isConfigured: gw.isConfigured,
     live: reading?.live ?? [],
     last: reading?.last ?? held.last,
     tally: reading?.tally ?? held.tally,
@@ -172,7 +96,7 @@ async function readOnce($: EngineInterface) {
 }
 
 /** Reads now; a call while a read is out runs one more read after it. */
-async function read$($: EngineInterface) {
+async function readNow($: EngineInterface) {
   if (isReading) {
     isReadAgain = true
     return
@@ -197,7 +121,7 @@ function pace($: EngineInterface, hasLive: boolean) {
   ticker?.cancel()
   tickerMs = want
   ticker = $.clock.every(want, () => {
-    void read$($)
+    void readNow($)
   })
 }
 
@@ -206,7 +130,7 @@ async function kick($: EngineInterface) {
   const now = await $.clock.now()
   if (now - lastKickAt < KICK_GAP_MS) return
   lastKickAt = now
-  void read$($)
+  void readNow($)
 }
 
 export const register: Register = (on, options) => {
@@ -215,11 +139,11 @@ export const register: Register = (on, options) => {
       name: 'omni',
       description: 'Show or hide the OmniRoute meters above the prompt',
     })
-    await resolveTarget($, options)
+    gw = await resolveGateway($, options)
     const usage = await $.session.usage().catch(() => undefined)
     sinceMs = usage?.startedAt ?? (await $.clock.now())
     limitsReadAt = 0
-    await read$($)
+    await readNow($)
 
     return next(e)
   })
@@ -284,60 +208,39 @@ export const register: Register = (on, options) => {
 
     const { Box, Text } = $.ui.resolve(e)
     const columns = Math.max(24, e.props.bodyColumns)
+    const draw = (segs: Seg[]) =>
+      segs.map((s, i) => (
+        <Text key={`s${i}`} color={s.color} dimColor={s.dim === true}>
+          {s.text}
+        </Text>
+      ))
 
     if (snap.reach !== 'up') {
-      return (
-        <Box>
-          <Text color={snap.reach === 'auth' ? FAIR : POOR} wrap="truncate-end" maxLines={1}>
-            {oneLine(
-              snap.reach === 'auth'
-                ? `⇄ OmniRoute wants a manage-scope API key — /config → omniroute-meters`
-                : `⇄ OmniRoute not answering at ${snap.baseUrl}`,
-              columns,
-            )}
-          </Text>
-        </Box>
+      const segs = fit(
+        snap.reach === 'auth'
+          ? [{ text: '⇄ ', color: FAIR }, { text: 'OmniRoute wants a manage-scope API key — /config → omniroute-meters', color: FAIR }]
+          : [{ text: '⇄ ', color: POOR }, { text: `OmniRoute not answering at ${snap.baseUrl}`, color: POOR }],
+        columns,
       )
+      return <Box>{draw(segs)}</Box>
     }
 
-    const now = snap.at
     const first = snap.live[0]
-    const more = snap.live.length - 1
     const last = snap.last
 
-    let glyph = '·'
-    let color = UNKNOWN
-    let line = 'OmniRoute · no requests yet this session'
+    let glyph: Seg = { text: '·', color: UNKNOWN }
+    let line: Seg[] = [{ text: 'OmniRoute · no requests yet this session', dim: true }]
     let connectionId: string | null = null
 
     if (first !== undefined) {
-      glyph = '●'
-      color = 'claude'
+      glyph = { text: '●', color: LIVE }
+      line = liveSegs(first, snap.at, snap.live.length - 1)
       connectionId = first.connectionId
-      line = [
-        `${shortModel(first.model)} → ${route(first.provider, first.account)}`,
-        first.combo ? `combo ${first.combo}` : null,
-        `↑${fmtTokens(first.tokensIn)} ↓${fmtTokens(first.tokensOut)}`,
-        fmtMs(Math.max(0, now - first.startedAt)),
-        more > 0 ? `+${more} more` : null,
-      ]
-        .filter(Boolean)
-        .join(' · ')
     } else if (last !== null) {
-      const failed = last.status >= 400 || last.error !== null
-      glyph = failed ? '✗' : '✓'
-      color = failed ? POOR : GOOD
+      const failed = isFailed(last)
+      glyph = { text: failed ? '✗' : '✓', color: failed ? POOR : GOOD }
+      line = lastSegs(last)
       connectionId = last.connectionId
-      line = [
-        `${shortModel(last.model)} → ${route(last.provider, last.account)}`,
-        last.combo ? `combo ${last.combo}` : null,
-        failed ? `${last.status || 'error'}${last.error ? ` ${last.error}` : ''}` : null,
-        `↑${fmtTokens(last.tokensIn)} ↓${fmtTokens(last.tokensOut)}`,
-        fmtMs(last.durationMs),
-        last.ttftMs !== null && !failed ? `ttft ${fmtMs(last.ttftMs)}` : null,
-      ]
-        .filter(Boolean)
-        .join(' · ')
     }
 
     const windows = connectionId !== null ? (snap.quotas[connectionId] ?? []) : []
@@ -346,23 +249,19 @@ export const register: Register = (on, options) => {
 
     return (
       <Box flexDirection="column">
-        <Box gap={1}>
-          <Text color={color}>⇄ {glyph}</Text>
-          <Text wrap="truncate-end" maxLines={1}>
-            {oneLine(line, columns - 4)}
-          </Text>
-        </Box>
+        <Box>{draw(fit([{ text: '⇄ ', dim: true }, glyph, { text: ' ' }, ...line], columns))}</Box>
         {showMeters && (
           <Box gap={2}>
             {windows.map(w => (
               <Box key={w.key}>
-                <Text color={tone(w.percent)}>
+                <Text color={percentTone(w.percent)}>
                   {w.title} {glyphFor(w.percent / 100)} {Math.round(w.percent)}%
                 </Text>
               </Box>
             ))}
             <Box key="req">
-              <Text dimColor>REQ {t.requests}</Text>
+              <Text dimColor>REQ </Text>
+              <Text>{t.requests}</Text>
             </Box>
             {t.errors > 0 && (
               <Box key="err">
@@ -370,9 +269,10 @@ export const register: Register = (on, options) => {
               </Box>
             )}
             <Box key="tok">
-              <Text dimColor>
-                TOK ↑{fmtTokens(t.tokensIn)} ↓{fmtTokens(t.tokensOut)}
-              </Text>
+              <Text dimColor>TOK </Text>
+              <Text color={TOKENS_IN}>↑{fmtTokens(t.tokensIn)}</Text>
+              <Text> </Text>
+              <Text color={TOKENS_OUT}>↓{fmtTokens(t.tokensOut)}</Text>
             </Box>
           </Box>
         )}

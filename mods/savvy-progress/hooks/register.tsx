@@ -1,7 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { SavvyAgent, SavvySnapshot } from '../types'
+import { readCalls, resolveGateway } from './gateway'
+import type { Gateway } from './gateway'
+import { DEFAULT_BASE_URL } from './omniroute'
+import { FAIR, GOOD, LIVE, POOR, fit, fmtTokens, join, liveSegs, shortModel } from './palette'
+import type { Seg } from './palette'
+import type { SavvyAgent, SavvyOmni, SavvySnapshot } from '../types'
+
+const NO_OMNI: SavvyOmni = { reach: 'idle', isConfigured: false, live: [], last: null }
 
 const EMPTY: SavvySnapshot = {
   at: 0,
@@ -9,6 +16,7 @@ const EMPTY: SavvySnapshot = {
   tools: 0,
   agents: [],
   doneCount: 0,
+  omni: NO_OMNI,
 }
 
 // Change the tag when a field of the snapshot changes: it declines what an
@@ -16,7 +24,7 @@ const EMPTY: SavvySnapshot = {
 const snapshot = atom(
   { plugin: 'savvy-progress', key: 'snapshot' } as const,
   EMPTY,
-  { shape: 'snapshot-2' },
+  { shape: 'snapshot-3' },
 )
 const isHidden = atom(
   { plugin: 'savvy-progress', key: 'isHidden' } as const,
@@ -28,7 +36,16 @@ const TICK_MS = 1000
 /** Agent rows the band draws before it says `+n more`. */
 const MAX_AGENT_ROWS = 6
 
-const LIVE: readonly string[] = ['pending', 'running', 'waiting', 'idle']
+const LIVE_STATUSES: readonly string[] = ['pending', 'running', 'waiting', 'idle']
+
+/** What the spinner says for each thing a turn does, in place of a random word. */
+const MODE_WORDS: Record<string, string> = {
+  requesting: 'Requesting',
+  thinking: 'Thinking',
+  responding: 'Responding',
+  'tool-input': 'Writing tool call',
+  'tool-use': 'Running tools',
+}
 
 /**
  * The turn's own figures, which no engine call reports: the module's, so a
@@ -37,18 +54,15 @@ const LIVE: readonly string[] = ['pending', 'running', 'waiting', 'idle']
 let ticker: Timer | null = null
 let turnStartedAt: number | null = null
 let tools = 0
+let lastTool: string | null = null
+/** OmniRoute, or null when the person turned that part off. */
+let gw: Gateway | null = null
+let sinceMs = 0
 
-const isLive = (status: string) => LIVE.includes(status)
+/** A whole turn's time: green under a minute, amber to three, red past it. */
+const turnTone = (ms: number): string => (ms >= 180_000 ? POOR : ms >= 60_000 ? FAIR : GOOD)
 
-/** `96.4k`, `1.2M`, `820`. */
-const fmtTokens = (n: number): string => {
-  if (!Number.isFinite(n) || n <= 0) return '0'
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 10_000) return `${Math.round(n / 1000)}k`
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
-
-  return `${Math.round(n)}`
-}
+const isLive = (status: string) => LIVE_STATUSES.includes(status)
 
 /** `9s`, `1m 04s`, `1h 02m`. */
 const fmtElapsed = (ms: number): string => {
@@ -86,13 +100,30 @@ const glyphOf = (status: string): string => {
   return '·'
 }
 
+/** OmniRoute's call log, or the last reading kept when it did not answer. */
+const readOmni = async ($: EngineInterface, held: SavvyOmni): Promise<SavvyOmni> => {
+  if (gw === null) return NO_OMNI
+  const calls = await readCalls($, gw, sinceMs)
+
+  return {
+    reach: calls.reach,
+    isConfigured: gw.isConfigured,
+    live: calls.reading?.live ?? [],
+    last: calls.reading?.last ?? held.last,
+  }
+}
+
 /**
- * Reads the live agents and writes the snapshot, which redraws the band.
- * Resolves whether any agent is still live.
+ * Reads the live agents and OmniRoute and writes the snapshot, which redraws
+ * the band. Resolves whether anything is still live.
  */
 const take = async ($: EngineInterface): Promise<boolean> => {
   const at = await $.clock.now()
-  const list = await $.agent.list().catch(() => [])
+  const held = await read($, snapshot)
+  const [list, omni] = await Promise.all([
+    $.agent.list().catch(() => []),
+    readOmni($, held.omni),
+  ])
 
   const agents: SavvyAgent[] = list
     .filter(one => isLive(one.status))
@@ -113,17 +144,18 @@ const take = async ($: EngineInterface): Promise<boolean> => {
     tools,
     agents,
     doneCount: Math.max(0, list.length - agents.length),
+    omni,
   }))
 
-  return agents.length > 0
+  return agents.length > 0 || omni.live.length > 0
 }
 
 /** Samples every second while a turn runs or an agent is live. */
 const startTicker = ($: EngineInterface) => {
   if (ticker) return
   ticker = $.clock.every(TICK_MS, () => {
-    void take($).then(hasAgents => {
-      if (hasAgents || turnStartedAt !== null) return
+    void take($).then(hasLive => {
+      if (hasLive || turnStartedAt !== null) return
       ticker?.cancel()
       ticker = null
     })
@@ -132,18 +164,32 @@ const startTicker = ($: EngineInterface) => {
 
 /** One last reading at the end of a turn, and quiet again if nothing is left. */
 const settle = async ($: EngineInterface) => {
-  const hasAgents = await take($)
-  if (hasAgents || !ticker) return
+  const hasLive = await take($)
+  if (hasLive || !ticker) return
   ticker.cancel()
   ticker = null
 }
 
-export const register: Register = on => {
+/** The spinner's word: the request OmniRoute is serving, else what the turn is doing. */
+const spinnerWord = (mode: string, omni: SavvyOmni): string => {
+  const call = omni.live[0]
+  if (call !== undefined && mode !== 'tool-use' && mode !== 'tool-input') {
+    return `${shortModel(call.model)} → ${call.provider}`
+  }
+  if (mode === 'tool-use' && lastTool !== null) return `Running ${lastTool}`
+
+  return MODE_WORDS[mode] ?? 'Working'
+}
+
+export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'savvy',
       description: 'Show or hide the Savvy Progress band',
     })
+    gw = options.omniroute === false ? null : await resolveGateway($, options)
+    const usage = await $.session.usage().catch(() => undefined)
+    sinceMs = usage?.startedAt ?? (await $.clock.now())
     await take($)
 
     return next(e)
@@ -163,6 +209,7 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     turnStartedAt = await $.clock.now()
     tools = 0
+    lastTool = null
     startTicker($)
     await take($)
 
@@ -171,6 +218,14 @@ export const register: Register = on => {
 
   on('tool.call', ($, e, next) => {
     tools += 1
+    lastTool = e.tool
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Raised after each API response: read OmniRoute again right away.
+  on('session.measure', ($, e, next) => {
+    if (gw !== null && turnStartedAt !== null) void take($)
 
     return next(e)
   })
@@ -196,6 +251,20 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // The animated line's random word (`Sauteing…`) becomes what is happening.
+  on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
+    // The desktop already names the step (`Creating notes.md`); keep that.
+    if (e.surface !== 'terminal' && e.props.word !== 'Working') return next(e)
+    const snap = await read($, snapshot)
+
+    return next({ ...e, props: { ...e.props, word: spinnerWord(e.props.mode, snap.omni) } })
+  })
+
+  // The closing line's random past tense (`Baked for 3s`) becomes plain words.
+  on('ui.render', { component: 'TurnDuration' }, ($, e, next) =>
+    next({ ...e, props: { ...e.props, word: 'Worked' } }),
+  )
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey || (await read($, isHidden))) {
       return next(e)
@@ -206,21 +275,44 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const { Box, Text, Progress } = $.ui.resolve(e)
+    const { Box, Text } = $.ui.resolve(e)
     const columns = Math.max(24, e.props.bodyColumns)
     const room = Math.max(1, Math.min(MAX_AGENT_ROWS, e.props.maxRows - 2))
     const shown = snap.agents.slice(0, room)
     const more = snap.agents.length - shown.length
     const now = Math.max(snap.at, snap.turnStartedAt ?? 0)
 
+    // The working row, colour coded the way omniroute-meters draws a request.
+    let working: Seg[] = []
+    if (snap.turnStartedAt !== null) {
+      const elapsed = now - snap.turnStartedAt
+      const call = snap.omni.live[0]
+      working = fit(
+        [
+          { text: '● ', color: LIVE },
+          ...join([
+            [
+              { text: 'Working ', dim: true },
+              { text: fmtElapsed(elapsed), color: turnTone(elapsed) },
+            ],
+            [{ text: `${snap.tools} ${snap.tools === 1 ? 'tool call' : 'tool calls'}`, dim: true }],
+            call !== undefined ? liveSegs(call, snap.at, snap.omni.live.length - 1) : null,
+          ]),
+        ],
+        columns,
+      )
+    }
+
     return (
       <Box flexDirection="column">
-        {snap.turnStartedAt !== null && (
-          <Progress
-            label={`Working ${fmtElapsed(now - snap.turnStartedAt)}`}
-            valueText={`${snap.tools} ${snap.tools === 1 ? 'tool call' : 'tool calls'}`}
-            color="claude"
-          />
+        {working.length > 0 && (
+          <Box key="working">
+            {working.map((s, i) => (
+              <Text key={`w${i}`} color={s.color} dimColor={s.dim === true}>
+                {s.text}
+              </Text>
+            ))}
+          </Box>
         )}
         {shown.map(one => (
           <Box key={one.id} gap={1}>

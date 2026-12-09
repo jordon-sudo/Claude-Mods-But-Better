@@ -21,6 +21,21 @@ DubLow's [`usage-rings`](https://github.com/DubLow-Digital/Dublow_Claude_Mods/tr
 - `✗` (red): the newest request failed. Shows the HTTP status and
   OmniRoute's error summary.
 
+Every piece has its own colour:
+
+| Piece | Colour |
+| --- | --- |
+| model | by family: Claude orange, GPT green, Gemini blue, open models lilac |
+| provider | its own colour, the same every time (a known provider's brand colour, otherwise a fixed pick from its name, never red, amber or green) |
+| account | dim |
+| combo | magenta |
+| `↑` tokens in / `↓` tokens out | cyan / green |
+| duration | green under 10s, amber to 30s, red past that |
+| `ttft` | green under 1.5s, amber to 5s, red past that |
+
+When the band is narrow it drops pieces from the end, so the route stays
+and the timings go first.
+
 **Row two is the meters.**
 
 - The quota windows of the account that request went to, drawn the same way
@@ -79,6 +94,12 @@ claude plugin install omniroute-meters@claude-mods-but-better
 
 - `hooks/register.tsx`: the poller, the hooks that trigger reads, and the band itself.
 - `hooks/omniroute.ts`: pure parsing of OmniRoute's call-log and provider-limits JSON.
+- `hooks/gateway.ts`: finding OmniRoute (URL, key) and reading it.
+- `hooks/palette.ts`: the colour coding and the coloured pieces of a request's line.
+
+`omniroute.ts`, `gateway.ts` and `palette.ts` are kept identical in
+[`savvy-progress`](../savvy-progress), so both mods show the same request
+the same way. Change them in both places, or copy them across.
 - `hooks/meter.ts`: the quarter-circle glyphs, from `usage-rings`.
 - `types/index.d.ts`: the snapshot the band draws from.
 

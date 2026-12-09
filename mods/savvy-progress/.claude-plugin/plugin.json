@@ -1,7 +1,35 @@
 {
   "name": "savvy-progress",
-  "version": "0.2.0",
-  "description": "A working row and a live agents panel in the band above the prompt.",
-  "author": { "name": "DubLow Digital" },
-  "types": "./types/index.d.ts"
+  "version": "0.3.0",
+  "description": "A working row and a live agents panel in the band above the prompt, colour coded with OmniRoute's live request when Claude Code runs through it; the spinner says what is happening instead of a random word.",
+  "author": {
+    "name": "DubLow Digital"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "omniroute": {
+      "type": "boolean",
+      "title": "Show OmniRoute",
+      "description": "Read OmniRoute's live requests into the working row and the spinner, when Claude Code runs through OmniRoute.",
+      "default": true
+    },
+    "baseUrl": {
+      "type": "string",
+      "title": "OmniRoute URL",
+      "description": "Where OmniRoute's dashboard API answers. Empty: taken from ANTHROPIC_BASE_URL, else http://localhost:20128.",
+      "default": ""
+    },
+    "token": {
+      "type": "string",
+      "title": "OmniRoute API key",
+      "sensitive": true,
+      "description": "Optional: a manage-scope OmniRoute API key, sent to OmniRoute only. Empty: the key Claude Code already sends to OmniRoute is reused, when the URL above is that same gateway."
+    },
+    "apiKeyFilter": {
+      "type": "string",
+      "title": "Only this API key",
+      "description": "Optional: show only requests made with this OmniRoute API key name.",
+      "default": ""
+    }
+  }
 }

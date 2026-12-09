@@ -3,6 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { originOf, percentUsedOf, readCallLogs, readProviderLimits, titleFor } from '../hooks/omniroute'
+import { durationTone, fit, lastSegs, plain, providerTone, ttftTone } from '../hooks/palette'
 
 const NOW = 1_700_000_000_000
 const iso = (ms: number) => new Date(ms).toISOString()
@@ -270,4 +271,42 @@ test('/omni hides the band, and shows it again', async ($, on) => {
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(textOf(await ui.drawn())).toContain('anthropic')
   await ui.unmount()
+})
+
+test('each piece of the line has its own colour', async ($, on) => {
+  engine(on, { logs: { status: 200, body: [done({ duration: 42_000, ttft: 900 })] } })
+  await start($)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const texts = collect(await ui.drawn(), 'Text')
+  const colorOf = (s: string) => texts.find(one => textOf(one) === s)?.props?.color
+
+  expect(colorOf('claude-sonnet-4-5')).toBe('#d97757') // a Claude model
+  expect(colorOf('anthropic')).toBe('#d97757') // its provider
+  expect(colorOf('↑12k')).toBe('#7cc8ff') // tokens in
+  expect(colorOf('↓420')).toBe('#9ece6a') // tokens out
+  expect(colorOf('42.0s')).toBe('#ff3b3b') // a very slow request
+  expect(colorOf('900ms')).toBe('#2ec4b6') // a quick first token
+  await ui.unmount()
+})
+
+test('a provider keeps the same colour, and never a status colour', () => {
+  expect(providerTone('some-new-provider')).toBe(providerTone('some-new-provider'))
+  for (const p of ['nvidia', 'kiro', 'qoder', 'zai', 'groq']) {
+    expect(['#2ec4b6', '#ffd60a', '#ff3b3b']).not.toContain(providerTone(p))
+  }
+  expect(durationTone(2000)).toBe('#2ec4b6')
+  expect(durationTone(12_000)).toBe('#ffd60a')
+  expect(ttftTone(6000)).toBe('#ff3b3b')
+})
+
+test('a narrow band keeps the route and drops the timings', () => {
+  const segs = lastSegs({
+    id: 'r', model: 'gpt-5', provider: 'openai', account: 'work', connectionId: null, combo: null,
+    status: 200, durationMs: 3000, ttftMs: 500, tokensIn: 10, tokensOut: 5, error: null, at: 0,
+  })
+  const narrow = plain(fit(segs, 22))
+  expect(narrow.startsWith('gpt-5 → openai/work')).toBe(true)
+  expect(narrow).not.toContain('ttft')
+  expect(narrow.length).toBeLessThanOrEqual(22)
 })

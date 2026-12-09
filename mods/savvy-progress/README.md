@@ -7,12 +7,26 @@ you type instead of behind a command.
 It draws, in that order:
 
 - **A working row,** only while a turn is running: how long the turn has been
-  going and how many tool calls it has made so far.
+  going (green under a minute, amber to three, red past that) and how many
+  tool calls it has made so far. When Claude Code runs through
+  [OmniRoute](https://github.com/diegosouzapw/OmniRoute), the request in
+  flight follows on the same row, colour coded the same way
+  [`omniroute-meters`](../omniroute-meters) draws it:
+  `● Working 12s · 3 tool calls · claude-sonnet-4-5 → anthropic/work · ↑12k ↓40 · 3.0s`.
 - **One row per live agent:** a coloured dot for its status (running, waiting,
   pending), its name, its latest progress summary flattened to one line, how
   long it has been going, and the tokens it has used. Up to six rows, then
   `+n more`. Background agents keep their rows after the turn that spawned
   them ends.
+
+It also replaces the random words Claude Code shows while working:
+
+- **The spinner** (`Sauteing…`) says what is actually happening: the request
+  OmniRoute is serving (`claude-sonnet-4-5 → anthropic…`), or, without
+  OmniRoute, `Requesting`, `Thinking`, `Responding`, `Writing tool call` or
+  `Running Bash` (the tool that was called). On the desktop app, which already
+  names the step (`Creating notes.md`), that name is kept.
+- **The closing line** (`Baked for 3s`) reads `Worked for 3s`.
 
 With nothing running the band draws nothing and yields its slot back to the
 engine. For a standing read of the context window, see
@@ -41,7 +55,10 @@ every session you start afterwards).
 
 ## Use
 
-Nothing to configure. One command:
+Nothing to configure. OmniRoute is found the same way as in `omniroute-meters`
+(from `ANTHROPIC_BASE_URL`, else `localhost:20128`, and nothing is shown if it
+isn't there). `/config` → savvy-progress has **Show OmniRoute** to turn that
+part off, plus the same URL, API key and key-filter options. One command:
 
 | Command  | What it does                        |
 | -------- | ----------------------------------- |
@@ -64,8 +81,16 @@ terminal), and the band yields on its own while a survey holds that slot.
 - `turn.start`, `tool.call`, `turn.complete` and `turn.abort` keep the turn's
   own elapsed time and tool count, which no engine call reports.
 
-It reads; it changes nothing. No tool call is blocked or rewritten, no prompt
-is touched, and nothing leaves the machine.
+- With OmniRoute on, each sample also reads OmniRoute's
+  `/api/usage/call-logs`, and `session.measure` (raised after each API
+  response) reads it again right away. `hooks/omniroute.ts`,
+  `hooks/gateway.ts` and `hooks/palette.ts` are identical copies of the files in
+  `omniroute-meters`.
+- `ui.render` hooks on `Spinner` and `TurnDuration` rewrite only their `word`.
+  The engine still draws the elapsed time and token count.
+
+It changes nothing about your work: no tool call is blocked or rewritten and
+no prompt is touched. The only requests it makes go to your own OmniRoute.
 
 ## Developing it
 

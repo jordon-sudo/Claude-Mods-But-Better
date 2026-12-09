@@ -1,6 +1,6 @@
 {
   "name": "omniroute-meters",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Live OmniRoute activity in the band above the prompt: the request in flight, where it was routed, its tokens, and the routed account's quota windows as Unicode meters.",
   "author": { "name": "jordon-sudo" },
   "types": "./types/index.d.ts",
