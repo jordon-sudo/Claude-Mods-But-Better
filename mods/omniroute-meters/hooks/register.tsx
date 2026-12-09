@@ -61,7 +61,7 @@ const isHidden = atom({ plugin: 'omniroute-meters', key: 'isHidden' } as const, 
 const combosPanel = atom(
   { plugin: 'omniroute-meters', key: 'combos' } as const,
   { at: 0, reach: 'idle', combos: [], refresh: null } as ComboPanel,
-  { shape: 'combos-2' },
+  { shape: 'combos-3' },
 )
 
 /** The main bar names the provider alone: no model, no account. */
@@ -528,7 +528,7 @@ export const register: Register = (on, options) => {
                       <Box>
                         <Text bold color={providerTone(step.provider)}>{step.provider}</Text>
                         {combo.steps.some(o => o !== step && o.kind === 'model' && o.provider === step.provider) && (
-                          <Text dimColor>{` ${shortModel(step.title)}`}</Text>
+                          <Text dimColor>{` ${shortModel(step.model)}`}</Text>
                         )}
                       </Box>
                     ) : (

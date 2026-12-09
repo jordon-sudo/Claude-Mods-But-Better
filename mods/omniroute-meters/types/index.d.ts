@@ -179,6 +179,8 @@ export type StepView = {
   title: string
   kind: 'model' | 'wildcard' | 'combo-ref'
   provider: string | null
+  /** The model the step names, without its provider prefix. */
+  model: string
   /** Requests to it in the last minute and since the session started. */
   perMinute: number
   calls: number

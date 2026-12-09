@@ -156,7 +156,7 @@ When a combo passes over a target, a row under the request says why:
 
 ```
 ⇄ ✗ grok-cli · combo coder · 402 out of credits
-↳ coder: grok-cli ✗ failed · nvidia ⊘ model locked out · cloudflare … not reached
+↳ coder: grok-cli ✗ failed · nvidia ⊘ model locked out · logfare … not reached
 ```
 
 OmniRoute puts an `X-OmniRoute-Combo-Trace` header on every combo reply. The

@@ -731,7 +731,19 @@ test('two models of one provider in a combo keep a model hint', async ($, on) =>
   on('ui.open', () => ({ value: { isPlaced: true } }))
   engine(on, {
     logs: { status: 200, body: [] },
-    combos: { status: 200, body: { combos: [{ name: 'duo', models: ['anthropic/claude-sonnet-4-5', 'anthropic/claude-haiku-4-5'] }] } },
+    combos: {
+      status: 200,
+      body: {
+        combos: [
+          { name: 'duo', models: ['anthropic/claude-sonnet-4-5', 'anthropic/claude-haiku-4-5'] },
+          // Labelled steps: the hint is still the model, not the label.
+          { name: 'free', models: [
+            { id: 'a', kind: 'model', model: 'logfare/deepseek-v4.1-flash', label: 'main' },
+            { id: 'b', kind: 'model', model: 'logfare/logfare/auto', providerId: 'logfare', label: 'main' },
+          ] },
+        ],
+      },
+    },
     rates: { status: 200, body: RATES },
   })
   await start($)
@@ -740,6 +752,9 @@ test('two models of one provider in a combo keep a model hint', async ($, on) =>
   const shown = textOf(await ui.drawn())
   expect(shown).toContain('anthropic claude-sonnet-4-5')
   expect(shown).toContain('anthropic claude-haiku-4-5')
+  expect(shown).toContain('logfare deepseek-v4.1-flash')
+  expect(shown).toContain('logfare auto')
+  expect(shown).not.toContain('logfare main')
   await ui.unmount()
 })
 
@@ -752,7 +767,7 @@ const TRACE = {
   decisions: [
     { step: 's1', target: 'grok-cli/grok-4.7', decision: 'dispatched', ts: NOW },
     { step: 's2', target: 'nvidia/qwen3-coder-480b', decision: 'skipped_before_dispatch', reason: 'model_lockout', ts: NOW },
-    { step: 's3', target: 'cloudflare/llama-4-scout', decision: 'not_reached', ts: NOW },
+    { step: 's3', target: 'logfare/deepseek-v4.1-flash', decision: 'not_reached', ts: NOW },
   ],
   terminal: { status: 402, errorClass: 'quota' },
 }
@@ -762,7 +777,7 @@ test('the trace reads each target as tried, skipped and why, or not reached', ()
   expect(t?.combo).toBe('coder')
   expect(t?.steps.map(s => s.outcome)).toEqual(['tried', 'skipped', 'not_reached'])
   const shown = plain(traceSegs(t!))
-  expect(shown).toBe('grok-cli ✗ failed · nvidia ⊘ model locked out · cloudflare … not reached')
+  expect(shown).toBe('grok-cli ✗ failed · nvidia ⊘ model locked out · logfare … not reached')
   expect(readComboTrace({ decisions: [] }, NOW, 200)).toBeNull()
 })
 

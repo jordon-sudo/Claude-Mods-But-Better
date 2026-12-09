@@ -243,6 +243,7 @@ export const buildComboViews = (input: {
       title: step.kind === 'wildcard' ? `${step.provider}/${step.model}` : step.label ?? step.model,
       kind: step.kind,
       provider: step.provider,
+      model: step.model,
       perMinute,
       calls: sum('calls'),
       errors: sum('errors'),
