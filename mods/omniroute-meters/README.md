@@ -150,6 +150,31 @@ A combo step is matched to call-log rows by model name. When the step's
 provider prefix is an alias rather than a real provider id (e.g. `gc/`),
 the provider is left out of the match.
 
+## Why a combo skipped a target
+
+When a combo passes over a target, a row under the request says why:
+
+```
+⇄ ✗ grok-cli · combo coder · 402 out of credits
+↳ coder: grok-cli ✗ failed · nvidia ⊘ model locked out · cloudflare … not reached
+```
+
+OmniRoute puts an `X-OmniRoute-Combo-Trace` header on every combo reply. The
+mod reads that header (only the header: the reply still streams to Claude
+Code untouched) and then fetches `/api/usage/combo-trace/<id>`, which lists
+each target in order:
+
+- **✗ failed / ✓**: OmniRoute sent the request to that target.
+- **⊘ reason**: skipped before sending, for example `model locked out`,
+  `cooling down until 14:05`, `no usable key`, `model not in catalog`,
+  `context too small` or `circuit open after failures`. A skipped target
+  never appears in the call logs, so this row is the only place you see it.
+- **… not reached**: OmniRoute stopped before it got to this target.
+
+The row only appears when some target was passed over, and only while the
+band has room for three rows. OmniRoute keeps traces in memory for 30
+minutes. Reading them needs the same manage-scope key as the rest of the mod.
+
 ## How fast it updates
 
 It reads OmniRoute's own dashboard API, which is the same data the
@@ -205,6 +230,7 @@ claude plugin install omniroute-meters@claude-mods-but-better
 - `hooks/nim.ts`: the NIM pacer and the system-prompt guidance.
 - `hooks/alerts.ts`: reads OmniRoute's refusals off the spinner, and finds accounts at a limit.
 - `hooks/combos.ts`: reads combos, accounts, lockouts and per-model usage into the pane's rows.
+- `hooks/trace.ts`: reads OmniRoute's combo decision trace into the "why" row.
 - `skills/nim-budget/SKILL.md`: the same rules as a skill.
 
 `omniroute.ts`, `gateway.ts` and `palette.ts` are kept identical in

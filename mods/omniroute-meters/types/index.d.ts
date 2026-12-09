@@ -94,6 +94,31 @@ export type OmniSnapshot = {
   alert: EngineAlert | null
   /** Account windows at a limit, whichever request is in view. */
   hot: HotWindow[]
+  /** The newest combo reply's decision trace, when a target was passed over. */
+  trace: ComboTrace | null
+}
+
+/** One combo target in OmniRoute's decision trace. */
+export type TraceStep = {
+  provider: string
+  model: string
+  /** Sent to the provider, skipped before sending, or never reached. */
+  outcome: 'tried' | 'skipped' | 'not_reached'
+  /** OmniRoute's skip reason, e.g. `model_lockout`. */
+  reason: string | null
+  /** A safe elaboration, e.g. a cooldown's ISO reset. */
+  detail: string | null
+}
+
+/** What a combo did with each target for one reply. */
+export type ComboTrace = {
+  /** When the reply came, in milliseconds since the epoch. */
+  at: number
+  combo: string | null
+  strategy: string | null
+  /** The reply's HTTP status. */
+  status: number | null
+  steps: TraceStep[]
 }
 
 /** An API error read off Claude Code's spinner while it retries. */

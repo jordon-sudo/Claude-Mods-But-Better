@@ -9,6 +9,7 @@ import { glyphFor } from './meter'
 import { NEW_PACER, NIM_GUIDANCE, plan, sentInLastMinute } from './nim'
 import type { Pacer } from './nim'
 import { DEFAULT_BASE_URL, callLogsUrl, isNvidia, providerLimitsUrl, readProviderLimits } from './omniroute'
+import { TRACE_HEADER, comboTraceUrl, passedOver, readComboTrace, traceSegs } from './trace'
 import {
   FAIR,
   GOOD,
@@ -32,7 +33,7 @@ import {
   shortModel,
 } from './palette'
 import type { Seg } from './palette'
-import type { ComboPanel, EngineAlert, OmniSnapshot, QuotaWindow, StepHealth } from '../types'
+import type { ComboPanel, ComboTrace, EngineAlert, OmniSnapshot, QuotaWindow, StepHealth } from '../types'
 
 const EMPTY: OmniSnapshot = {
   at: 0,
@@ -46,6 +47,7 @@ const EMPTY: OmniSnapshot = {
   rate: { perMinute: 0, isNvidia: false },
   alert: null,
   hot: [],
+  trace: null,
 }
 
 // Change the tag when a field of the snapshot changes: it declines what an
@@ -53,7 +55,7 @@ const EMPTY: OmniSnapshot = {
 const snapshot = atom(
   { plugin: 'omniroute-meters', key: 'snapshot' } as const,
   EMPTY,
-  { shape: 'omni-3' },
+  { shape: 'omni-4' },
 )
 const isHidden = atom({ plugin: 'omniroute-meters', key: 'isHidden' } as const, false)
 const combosPanel = atom(
@@ -104,6 +106,16 @@ let alert: EngineAlert | null = null
 let alertText = ''
 let names: Record<string, string> = {}
 let providers: Record<string, string> = {}
+
+/**
+ * The newest combo reply's trace id (from its `X-OmniRoute-Combo-Trace`
+ * header), its status and when it came; the id last read, and what it said.
+ */
+let traceId: string | null = null
+let traceStatus = 0
+let traceAt = 0
+let traceReadId: string | null = null
+let trace: ComboTrace | null = null
 
 /** Background reads that outlive their session (a reload, the end) fail quietly. */
 const quiet = () => undefined
@@ -221,6 +233,17 @@ async function readOnce($: EngineInterface) {
     }
   }
 
+  // A new combo reply: read why it went where it did, once.
+  if (calls.reach === 'up' && traceId !== null && traceId !== traceReadId) {
+    const id = traceId
+    const got = await getJson($, gw, comboTraceUrl(gw.base, id))
+    if (got.reach === 'up' || got.reach === 'down') {
+      traceReadId = id
+      const read = got.reach === 'up' ? readComboTrace(got.body, traceAt, traceStatus) : null
+      trace = read !== null && passedOver(read) ? read : null
+    }
+  }
+
   const reading = calls.reading
   // A request that got through after the error means it is over.
   const newest = Math.max(reading?.last?.at ?? 0, reading?.live[0]?.startedAt ?? 0)
@@ -250,6 +273,7 @@ async function readOnce($: EngineInterface) {
     rate: reading !== undefined || nim ? rate : held.rate,
     alert,
     hot: hotWindows(quotas ?? held.quotas, names, providers),
+    trace,
   }))
 
   return reading !== undefined && reading.live.length > 0
@@ -331,6 +355,20 @@ export const register: Register = (on, options) => {
         ? 'OmniRoute meters hidden. /omni shows them again.'
         : `OmniRoute meters are showing above the prompt, ${where}.`,
     }
+  })
+
+  // Every reply OmniRoute sends through a combo names its decision trace in a
+  // header. Read the header alone: the body streams on to the engine untouched.
+  on('http.fetch', async ($, e, next) => {
+    const res = await next(e)
+    const id = res.headers?.[TRACE_HEADER]
+    if (typeof id === 'string' && id.startsWith('combo-') && id !== traceId) {
+      traceId = id
+      traceStatus = res.status
+      traceAt = await $.clock.now()
+      void readNow($).catch(quiet)
+    }
+    return res
   })
 
   on('turn.start', async ($, e, next) => {
@@ -609,6 +647,8 @@ export const register: Register = (on, options) => {
     const routedProvider = first?.provider ?? (snap.alert === null ? last?.provider : undefined) ?? null
     const t = snap.tally
     const showMeters = e.props.maxRows >= 2
+    // Why the combo went where it did, while a target was passed over.
+    const showTrace = snap.trace !== null && e.props.maxRows >= 3
 
     // The one limit that matters for what is running: NIM's calls a minute,
     // else the routed account's fullest window, else every provider at a limit.
@@ -648,6 +688,20 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         <Box>{draw(fit([{ text: '⇄ ', dim: true }, glyph, { text: ' ' }, ...line], columns))}</Box>
+        {showTrace && snap.trace !== null && (
+          <Box>
+            {draw(
+              fit(
+                [
+                  { text: '↳ ', dim: true },
+                  { text: snap.trace.combo !== null ? `${snap.trace.combo}: ` : 'combo: ', dim: true },
+                  ...traceSegs(snap.trace),
+                ],
+                columns,
+              ),
+            )}
+          </Box>
+        )}
         {showMeters && (
           <Box>
             {draw(fit(meters, Math.max(12, columns - 10)))}

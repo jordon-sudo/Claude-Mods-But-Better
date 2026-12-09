@@ -1,6 +1,6 @@
 {
   "name": "savvy-progress",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "A working row and a live agents panel in the band above the prompt, colour coded with OmniRoute's live request when Claude Code runs through it; the spinner says what is happening instead of a random word.",
   "author": {
     "name": "DubLow Digital"

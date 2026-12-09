@@ -8,6 +8,7 @@ import { MAX_WAIT_MS, NEW_PACER, NIM_GUIDANCE, SPACING_MS, plan } from '../hooks
 import { isNvidia } from '../hooks/omniroute'
 import { hotWindows, parseEngineError, primaryWindow } from '../hooks/alerts'
 import { buildComboViews, readCombos, readRateLimits, usageByModel } from '../hooks/combos'
+import { readComboTrace, traceSegs } from '../hooks/trace'
 
 const NOW = 1_700_000_000_000
 const iso = (ms: number) => new Date(ms).toISOString()
@@ -79,7 +80,7 @@ type Answer = { status: number; body?: unknown }
 /** Nothing sits beneath the plugin: each hook here stands for the engine. */
 const engine = (
   on: On,
-  answers: { logs: Answer; limits?: Answer; combos?: Answer; rates?: Answer; posts?: string[] },
+  answers: { logs: Answer; limits?: Answer; combos?: Answer; rates?: Answer; trace?: Answer; posts?: string[] },
   seen: string[] = [],
 ) => {
   on('clock.now', () => ({ value: NOW }))
@@ -98,7 +99,9 @@ const engine = (
       answers.posts?.push(e.url)
       return { value: { status: 200, ok: true, headers: {}, text: '{}' } }
     }
-    const a = e.url.includes('provider-limits')
+    const a = e.url.includes('/api/usage/combo-trace/')
+      ? (answers.trace ?? { status: 404, body: {} })
+      : e.url.includes('provider-limits')
       ? (answers.limits ?? { status: 200, body: { caches: {} } })
       : e.url.includes('/api/combos')
         ? (answers.combos ?? { status: 200, body: { combos: [] } })
@@ -738,4 +741,45 @@ test('two models of one provider in a combo keep a model hint', async ($, on) =>
   expect(shown).toContain('anthropic claude-sonnet-4-5')
   expect(shown).toContain('anthropic claude-haiku-4-5')
   await ui.unmount()
+})
+
+// --- why a combo went where it did ------------------------------------
+
+const TRACE = {
+  invocationId: 'combo-abc',
+  comboName: 'coder',
+  strategy: 'priority',
+  decisions: [
+    { step: 's1', target: 'grok-cli/grok-4.7', decision: 'dispatched', ts: NOW },
+    { step: 's2', target: 'nvidia/qwen3-coder-480b', decision: 'skipped_before_dispatch', reason: 'model_lockout', ts: NOW },
+    { step: 's3', target: 'cloudflare/llama-4-scout', decision: 'not_reached', ts: NOW },
+  ],
+  terminal: { status: 402, errorClass: 'quota' },
+}
+
+test('the trace reads each target as tried, skipped and why, or not reached', () => {
+  const t = readComboTrace(TRACE, NOW, 402)
+  expect(t?.combo).toBe('coder')
+  expect(t?.steps.map(s => s.outcome)).toEqual(['tried', 'skipped', 'not_reached'])
+  const shown = plain(traceSegs(t!))
+  expect(shown).toBe('grok-cli ✗ failed · nvidia ⊘ model locked out · cloudflare … not reached')
+  expect(readComboTrace({ decisions: [] }, NOW, 200)).toBeNull()
+})
+
+test('a fallback that worked shows the one that answered', () => {
+  const t = readComboTrace(
+    { ...TRACE, decisions: [TRACE.decisions[0], { ...TRACE.decisions[1], decision: 'dispatched', reason: undefined }], terminal: { status: 200 } },
+    NOW,
+    200,
+  )
+  expect(plain(traceSegs(t!))).toBe('grok-cli ✗ failed · nvidia ✓')
+})
+
+test('a combo\'s failed final row names the target that failed, not the combo', () => {
+  const r = readCallLogs(
+    [done({ status: 402, provider: 'coder', model: 'coder', comboName: 'coder', error: '[402] grok-cli/grok-4.7: model — out of credits' })],
+    NOW - 600_000,
+  )
+  expect(r.last?.provider).toBe('grok-cli')
+  expect(readCallLogs([done()], NOW - 600_000).last?.provider).toBe('anthropic')
 })

@@ -66,8 +66,21 @@ const rowsOf = (body: unknown): Json[] => {
   return []
 }
 
-const providerOf = (row: Json): string =>
-  str(row.providerDisplay) ?? str(row.provider) ?? 'unknown'
+/**
+ * The provider a row names. A combo's failed final row names the combo
+ * itself (`coder`) as its provider: read the target from the error
+ * (`[402] grok-cli/grok-4.7: …`) or a `provider/model` model instead.
+ */
+const providerOf = (row: Json): string => {
+  const named = str(row.providerDisplay) ?? str(row.provider)
+  const combo = str(row.comboName)
+  if (named !== null && named !== combo) return named
+  const fromError = /\b([a-z0-9][\w.-]*)\/[\w.:-]+/i.exec(str(row.error) ?? '')
+  if (fromError?.[1]) return fromError[1]
+  const model = str(row.model) ?? str(row.requestedModel)
+  if (model !== null && model.includes('/')) return model.slice(0, model.indexOf('/'))
+  return named ?? 'unknown'
+}
 
 const tokensOf = (row: Json): { in: number; out: number } => {
   const t = isRecord(row.tokens) ? row.tokens : {}
