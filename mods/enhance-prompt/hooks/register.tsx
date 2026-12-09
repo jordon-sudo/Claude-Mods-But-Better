@@ -5,7 +5,7 @@ import { gatherContext } from './context'
 import { protect, restore } from './protect'
 
 /** Which model rewrites the draft, unless `/enhance model` chose another. */
-const DEFAULT_MODEL = 'sonnet'
+const DEFAULT_MODEL = 'haiku'
 /**
  * How long one rewrite may take. Free and gateway-routed models are often far
  * slower than the API, and reasoning models think before they answer.
@@ -17,8 +17,11 @@ const MAX_TOKENS = 4000
 const KEEP = 'KEEP'
 /** Where the `/enhance` setting is kept across sessions. */
 const ENABLED_KEY = 'enabled'
-/** Where the `/enhance model` choice is kept across sessions. */
-const MODEL_KEY = 'model'
+/**
+ * Where the `/enhance model` choice is kept across sessions. Renamed when the
+ * default moved to haiku, so a choice stored before then no longer applies.
+ */
+const MODEL_KEY = 'model-2'
 
 const LABEL = '★ Enhance Prompt'
 const BUSY_LABEL = '★ Enhancing…'

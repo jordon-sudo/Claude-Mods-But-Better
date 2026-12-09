@@ -71,14 +71,14 @@ reports them (the fullscreen, alternate-screen layout) and in the desktop app.
 | `/enhance off` | Hides it |
 | `/enhance model` | Shows which model the rewrite uses |
 | `/enhance model <name>` | Uses that model: a tier (`haiku`, `sonnet`, `opus`) or any model ID your setup serves |
-| `/enhance model default` | Goes back to `sonnet` |
+| `/enhance model default` | Goes back to `haiku` |
 
 Both settings are kept in `$.store`, so they survive a restart.
 
 Behind a gateway such as OmniRoute, the tiers map to whatever
 `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `..._SONNET_MODEL` and `..._OPUS_MODEL` name.
-Free models there can be slow, so pick a fast one, for example
-`/enhance model haiku`.
+The default is `haiku`, the fastest tier, so point
+`ANTHROPIC_DEFAULT_HAIKU_MODEL` at a quick model.
 
 ## How it works
 
@@ -93,7 +93,7 @@ Free models there can be slow, so pick a fast one, for example
   conversation, each clipped, each failure survivable.
 - `types/index.d.ts` — the two `$.state` values the button draws from.
 
-The rewrite runs on `sonnet` (or the model `/enhance model` chose) at `low`
+The rewrite runs on `haiku` (or the model `/enhance model` chose) at `low`
 effort with a 120-second timeout, and costs one small model call per press.
 
 ## Developing it

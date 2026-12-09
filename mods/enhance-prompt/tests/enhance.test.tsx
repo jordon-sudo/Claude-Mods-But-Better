@@ -45,6 +45,7 @@ const engine = (
   box: Box,
   answer: string,
   onStoreSet?: (value: unknown) => void,
+  models: string[] = [],
 ) => {
   on('command.register', () => ({ value: { command: 'enhance' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -60,7 +61,10 @@ const engine = (
   }))
   on('session.messages', () => ({ value: [] }))
   on('tool.list', () => ({ value: [] }))
-  on('model.complete', () => ({
+  on('model.complete', (_, e) => {
+    models.push(String(e.model))
+
+    return {
     value: {
       isAnswered: true,
       text: answer,
@@ -71,7 +75,8 @@ const engine = (
         cache_creation_input_tokens: 0,
       },
     },
-  }))
+    }
+  })
   on('prompt.read', () => ({ value: { text: box.text, cursor: 0 } }))
   on('prompt.fill', (_, e) => {
     box.text = e.text
@@ -248,4 +253,17 @@ test('the button draws nowhere above the prompt any more', async ($, on) => {
 
   expect(await band.find({ type: 'Button', key: 'enhance' })).toBeUndefined()
   await band.unmount()
+})
+
+test('the rewrite runs on haiku', async ($, on) => {
+  const models: string[] = []
+  const box = { text: 'fix the thing' }
+  engine(on, box, 'Fix the failing test in src/thing.ts.', undefined, models)
+
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...FOOTER, surface: 'terminal' })
+  await ui.press({ key: 'enhance' })
+
+  expect(models).toEqual(['haiku'])
+  await ui.unmount()
 })
