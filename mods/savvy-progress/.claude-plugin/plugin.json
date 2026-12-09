@@ -1,0 +1,7 @@
+{
+  "name": "savvy-progress",
+  "version": "0.2.0",
+  "description": "A working row and a live agents panel in the band above the prompt.",
+  "author": { "name": "DubLow Digital" },
+  "types": "./types/index.d.ts"
+}
