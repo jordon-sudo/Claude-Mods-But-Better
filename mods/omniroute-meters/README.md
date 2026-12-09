@@ -36,12 +36,22 @@ Every piece has its own colour:
 When the band is narrow it drops pieces from the end, so the route stays
 and the timings go first.
 
+- `✗` with `nothing reached a provider`: OmniRoute refused the request
+  before sending it anywhere, for example when every combo target was
+  skipped because an account hit its weekly limit. Those requests never go
+  into OmniRoute's call log, so the band reads the error off Claude Code's
+  retry line instead, and names the account:
+  `✗ 503 OmniRoute skipped every combo target · weekly 100% max-plan · retry 6/8 · nothing reached a provider`.
+
 **Row two is the meters.**
 
 - The quota windows of the account that request went to, drawn the same way
   as `usage-rings`: a title, a circle filled to the nearest quarter, and the
   exact percent. Green under 60%, amber up to 85%, red above that. Titles are
   shortened from OmniRoute's window names: `5H`, `7D`, `1D`, `MO`, `MIN`.
+- When no request names an account (nothing has got through yet, or it was
+  refused), any account with a window at **85% or more** is shown instead,
+  with when it resets: `max-plan 7D ● 100% resets in 2d 1h`.
 - `REQ`, `ERR` (shown only when there are errors) and `TOK`: totals for the
   requests since this Claude Code session started.
 - **Calls a minute**, right after `TOK`: `12/min`, or ` NIM 12/39 `
@@ -94,6 +104,13 @@ fast-free ● in use
   amber means a quota window is at 60% or more (or 21+ NIM calls a minute),
   red means 85% or more (or 31+ NIM calls a minute), `✗` means OmniRoute has
   locked the model out, and grey `○` means OmniRoute has no limit data for it.
+- **Refresh limits** (`r`): tells OmniRoute to fetch every provider's
+  limits again, the same as the Refresh button on its Provider Limits page.
+  If an account says 100% but you know it isn't, try this first. The quota
+  comes from the provider, not from your requests through OmniRoute, so an
+  account that has never been used through OmniRoute can still read 100%:
+  the limit may have been used up elsewhere, or the cached figure may be
+  stale.
 - **Usage:** calls in the last minute (the NIM counter on white for NVIDIA
   models), calls this session, tokens in and out, and errors.
 - **Limits:** one line per account the model can use, with its quota windows
@@ -163,6 +180,7 @@ claude plugin install omniroute-meters@claude-mods-but-better
 - `hooks/gateway.ts`: finding OmniRoute (URL, key) and reading it.
 - `hooks/palette.ts`: the colour coding and the coloured pieces of a request's line.
 - `hooks/nim.ts`: the NIM pacer and the system-prompt guidance.
+- `hooks/alerts.ts`: reads OmniRoute's refusals off the spinner, and finds accounts at a limit.
 - `hooks/combos.ts`: reads combos, accounts, lockouts and per-model usage into the pane's rows.
 - `skills/nim-budget/SKILL.md`: the same rules as a skill.
 

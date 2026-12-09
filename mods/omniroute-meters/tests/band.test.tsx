@@ -6,6 +6,7 @@ import { originOf, percentUsedOf, readCallLogs, readProviderLimits, titleFor } f
 import { durationTone, fit, lastSegs, plain, providerTone, rateTone, ttftTone } from '../hooks/palette'
 import { MAX_WAIT_MS, NEW_PACER, NIM_GUIDANCE, SPACING_MS, plan } from '../hooks/nim'
 import { isNvidia } from '../hooks/omniroute'
+import { hotWindows, parseEngineError } from '../hooks/alerts'
 import { buildComboViews, readCombos, readRateLimits, usageByModel } from '../hooks/combos'
 
 const NOW = 1_700_000_000_000
@@ -78,7 +79,7 @@ type Answer = { status: number; body?: unknown }
 /** Nothing sits beneath the plugin: each hook here stands for the engine. */
 const engine = (
   on: On,
-  answers: { logs: Answer; limits?: Answer; combos?: Answer; rates?: Answer },
+  answers: { logs: Answer; limits?: Answer; combos?: Answer; rates?: Answer; posts?: string[] },
   seen: string[] = [],
 ) => {
   on('clock.now', () => ({ value: NOW }))
@@ -93,6 +94,10 @@ const engine = (
   )
   on('http.fetch', (_, e) => {
     seen.push(e.url)
+    if (e.init?.method === 'POST') {
+      answers.posts?.push(e.url)
+      return { value: { status: 200, ok: true, headers: {}, text: '{}' } }
+    }
     const a = e.url.includes('provider-limits')
       ? (answers.limits ?? { status: 200, body: { caches: {} } })
       : e.url.includes('/api/combos')
@@ -582,4 +587,102 @@ test('the pane lists every combo model with its usage and limits', async ($, on)
     expect(nim?.props?.backgroundColor).toBe('#ffffff')
     await ui.unmount()
   }
+})
+
+// --- refused before dispatch ------------------------------------------------
+
+/** The spinner line Claude Code showed, word for word. */
+const BLOCKED =
+  '503 Service temporarily unavailable: all targets were skipped by pre-dispatch filters (weekly 100% conn:d97608a4… · retrying… · attempt 6/8'
+
+test('the spinner\'s 503 reads as what OmniRoute refused and why', () => {
+  const a = parseEngineError(BLOCKED, NOW)
+  expect(a?.status).toBe(503)
+  expect(a?.summary).toBe('OmniRoute skipped every combo target')
+  expect(a?.detail).toBe('weekly 100% conn:d97608a4')
+  expect(a?.connectionIds).toEqual(['d97608a4'])
+  expect(a?.attempt).toBe('6/8')
+  expect(parseEngineError('Sauteing', NOW)).toBeNull()
+  expect(parseEngineError(null, NOW)).toBeNull()
+})
+
+const SPINNER = {
+  plugin: 'omniroute-meters',
+  component: 'Spinner',
+  requestId: 'spinner',
+  props: { word: 'Working', message: BLOCKED, suffix: '…', mode: 'requesting' },
+} as const
+
+const BLOCKED_LIMITS = {
+  caches: { 'd97608a4-1111-2222': { quotas: { weekly: { remainingPercentage: 0, resetAt: iso(NOW + 2 * 86_400_000 + 3_600_000) } } } },
+}
+const BLOCKED_RATES = {
+  connections: [{ connectionId: 'd97608a4-1111-2222', provider: 'claude', name: 'max-plan', running: 0, queued: 0 }],
+  lockouts: [],
+}
+
+test('a request OmniRoute refused shows red, naming the account, not "no requests yet"', async ($, on) => {
+  on('ui.render', ($, e, next) => {
+    if (e.component !== 'Spinner') return next(e)
+    const { Text } = $.ui.resolve(e)
+    return <Text>spinner</Text>
+  })
+  engine(on, {
+    logs: { status: 200, body: [] },
+    limits: { status: 200, body: BLOCKED_LIMITS },
+    rates: { status: 200, body: BLOCKED_RATES },
+  })
+  await start($)
+  const spin = await $.ui.mount({ ...SPINNER, surface: 'terminal' })
+  await spin.drawn()
+  await spin.unmount()
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const drawn = await ui.drawn()
+  const shown = textOf(drawn)
+  expect(shown).toContain('✗')
+  expect(shown).toContain('503 OmniRoute skipped every combo target')
+  expect(shown).toContain('weekly 100% max-plan')
+  expect(shown).toContain('retry 6/8')
+  expect(shown).toContain('nothing reached a provider')
+  expect(shown).not.toContain('no requests yet')
+  // And the account itself, on the meters row, with when it resets.
+  expect(shown).toContain('max-plan 7D ● 100% resets in 2d 1h')
+  await ui.unmount()
+})
+
+test('accounts at a limit show even before any request', async ($, on) => {
+  engine(on, {
+    logs: { status: 200, body: [] },
+    limits: { status: 200, body: BLOCKED_LIMITS },
+    rates: { status: 200, body: BLOCKED_RATES },
+  })
+  await start($)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const shown = textOf(await ui.drawn())
+  expect(shown).toContain('accounts at a limit')
+  expect(shown).toContain('max-plan 7D ● 100%')
+  await ui.unmount()
+})
+
+test('only windows at 85% or more count as at a limit', () => {
+  const hot = hotWindows(
+    { a: [{ key: 'weekly', title: '7D', percent: 100, resetsAt: null }, { key: 'session', title: '5H', percent: 40, resetsAt: null }], b: [{ key: 'daily', title: '1D', percent: 86, resetsAt: null }] },
+    { a: 'max-plan' },
+  )
+  expect(hot.map(w => `${w.name} ${w.title}`)).toEqual(['max-plan 7D', 'b 1D'])
+})
+
+test('Refresh limits asks OmniRoute to fetch them again', async ($, on) => {
+  const posts: string[] = []
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  engine(on, { logs: { status: 200, body: [] }, combos: { status: 200, body: COMBOS }, rates: { status: 200, body: RATES }, posts })
+  await start($)
+  await $.command.run({ ...RUN, args: 'combos' })
+
+  const ui = await $.ui.mount({ ...COMBO_PANE, surface: 'terminal' })
+  await ui.press({ key: 'refresh-limits' } as never)
+  expect(posts).toEqual(['http://localhost:20128/api/usage/provider-limits'])
+  expect(textOf(await ui.drawn())).toContain('Limits refreshed.')
+  await ui.unmount()
 })

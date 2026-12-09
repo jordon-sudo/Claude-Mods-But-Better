@@ -90,6 +90,36 @@ export type OmniSnapshot = {
   quotas: Record<string, QuotaWindow[]>
   /** The calls-a-minute counter. */
   rate: CallRate
+  /** An error OmniRoute answered Claude Code with before any provider saw the request. */
+  alert: EngineAlert | null
+  /** Account windows at a limit, whichever request is in view. */
+  hot: HotWindow[]
+}
+
+/** An API error read off Claude Code's spinner while it retries. */
+export type EngineAlert = {
+  /** The HTTP status, e.g. 503. */
+  status: number
+  /** In plain words: `OmniRoute skipped every combo target`. */
+  summary: string
+  /** OmniRoute's own detail, e.g. `weekly 100% conn:d97608a4`. */
+  detail: string | null
+  /** Connection ids the detail names. */
+  connectionIds: string[]
+  /** Claude Code's retry count, e.g. `6/8`. */
+  attempt: string | null
+  /** When it was seen, in milliseconds since the epoch. */
+  at: number
+}
+
+/** One account window at or above 85%. */
+export type HotWindow = {
+  connectionId: string
+  /** The account's name, or the start of its id. */
+  name: string
+  title: string
+  percent: number
+  resetsAt: string | null
 }
 
 /** Model requests in the last minute, and whether an NVIDIA NIM model is in use. */
@@ -150,6 +180,8 @@ export type ComboPanel = {
   at: number
   reach: Reach
   combos: ComboView[]
+  /** What the last Refresh limits press came to, or null. */
+  refresh: string | null
 }
 
 declare module 'claude-code' {

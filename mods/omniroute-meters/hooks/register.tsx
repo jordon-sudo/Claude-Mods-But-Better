@@ -1,6 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
+import { hotWindows, parseEngineError, untilReset } from './alerts'
 import { buildComboViews, combosUrl, rateLimitsUrl, readCombos, readRateLimits, usageByModel } from './combos'
 import { getJson, readCalls, resolveGateway } from './gateway'
 import type { Gateway } from './gateway'
@@ -30,7 +31,7 @@ import {
   rateTone,
 } from './palette'
 import type { Seg } from './palette'
-import type { ComboPanel, OmniSnapshot, QuotaWindow, StepHealth } from '../types'
+import type { ComboPanel, EngineAlert, OmniSnapshot, QuotaWindow, StepHealth } from '../types'
 
 const EMPTY: OmniSnapshot = {
   at: 0,
@@ -42,6 +43,8 @@ const EMPTY: OmniSnapshot = {
   tally: { requests: 0, errors: 0, tokensIn: 0, tokensOut: 0 },
   quotas: {},
   rate: { perMinute: 0, isNvidia: false },
+  alert: null,
+  hot: [],
 }
 
 // Change the tag when a field of the snapshot changes: it declines what an
@@ -49,13 +52,13 @@ const EMPTY: OmniSnapshot = {
 const snapshot = atom(
   { plugin: 'omniroute-meters', key: 'snapshot' } as const,
   EMPTY,
-  { shape: 'omni-2' },
+  { shape: 'omni-3' },
 )
 const isHidden = atom({ plugin: 'omniroute-meters', key: 'isHidden' } as const, false)
 const combosPanel = atom(
   { plugin: 'omniroute-meters', key: 'combos' } as const,
-  { at: 0, reach: 'idle', combos: [] } as ComboPanel,
-  { shape: 'combos-1' },
+  { at: 0, reach: 'idle', combos: [], refresh: null } as ComboPanel,
+  { shape: 'combos-2' },
 )
 
 /** The combos pane, and how often it rereads while open. */
@@ -92,6 +95,11 @@ let nimSeenPerMinute = 0
 
 const isNimActive = () => routedNvidia || stepNvidia
 
+/** The newest API error seen on the spinner, its text, and account names by id. */
+let alert: EngineAlert | null = null
+let alertText = ''
+let names: Record<string, string> = {}
+
 /** Background reads that outlive their session (a reload, the end) fail quietly. */
 const quiet = () => undefined
 
@@ -125,10 +133,45 @@ async function readCombosPanel($: EngineInterface) {
       usage: logs.reach === 'up' ? usageByModel(logs.body, sinceMs, now) : [],
       activeCombo: snap.live[0]?.combo ?? snap.last?.combo ?? null,
     })
-    await update($, combosPanel, () => ({ at: now, reach: 'up' as const, combos: views }))
+    await update($, combosPanel, held => ({ at: now, reach: 'up' as const, combos: views, refresh: held.refresh }))
   } finally {
     isPaneReading = false
   }
+}
+
+/** `14:05:09`, in the machine's own time. */
+const clockTime = (ms: number): string => {
+  const d = new Date(ms)
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
+}
+
+/**
+ * Asks OmniRoute to fetch every provider's limits again (its own Refresh on
+ * the Provider Limits page), then rereads the band and the pane: a stale
+ * "weekly 100%" clears here.
+ */
+async function refreshLimits($: EngineInterface) {
+  await update($, combosPanel, held => ({ ...held, refresh: 'Refreshing limits…' }))
+  let result = 'Limits refreshed.'
+  try {
+    const res = await $.http.fetch(providerLimitsUrl(gw.base), {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        ...(gw.token ? { authorization: `Bearer ${gw.token}` } : {}),
+      },
+      timeoutMs: 60_000,
+    })
+    if (res.status === 401 || res.status === 403) result = 'Refresh refused: needs a manage-scope API key.'
+    else if (!res.ok) result = `Refresh failed: OmniRoute answered ${res.status}.`
+  } catch {
+    result = 'Refresh failed: OmniRoute did not answer.'
+  }
+  const now = await $.clock.now()
+  await update($, combosPanel, held => ({ ...held, refresh: `${result} (${clockTime(now)})` }))
+  limitsReadAt = 0
+  await readNow($)
+  await readCombosPanel($)
 }
 
 /** Opens the pane, reads it, and keeps it fresh while it stays open. */
@@ -158,14 +201,23 @@ async function readOnce($: EngineInterface) {
 
   let quotas: Record<string, QuotaWindow[]> | undefined
   if (calls.reach === 'up' && now - limitsReadAt >= LIMITS_MS) {
-    const limits = await getJson($, gw, providerLimitsUrl(gw.base))
+    const [limits, rates] = await Promise.all([
+      getJson($, gw, providerLimitsUrl(gw.base)),
+      getJson($, gw, rateLimitsUrl(gw.base)),
+    ])
     if (limits.reach === 'up') {
       quotas = readProviderLimits(limits.body)
       limitsReadAt = now
     }
+    if (rates.reach === 'up') {
+      names = Object.fromEntries(readRateLimits(rates.body).connections.map(c => [c.id, c.name]))
+    }
   }
 
   const reading = calls.reading
+  // A request that got through after the error means it is over.
+  const newest = Math.max(reading?.last?.at ?? 0, reading?.live[0]?.startedAt ?? 0)
+  if (alert !== null && newest > alert.at) alert = null
   if (reading !== undefined) {
     const routed = reading.live[0] ?? reading.last
     routedNvidia = routed !== null && routed !== undefined && isNvidia(routed.provider, routed.model)
@@ -189,6 +241,8 @@ async function readOnce($: EngineInterface) {
     tally: reading?.tally ?? held.tally,
     quotas: quotas ?? held.quotas,
     rate: reading !== undefined || nim ? rate : held.rate,
+    alert,
+    hot: hotWindows(quotas ?? held.quotas, names),
   }))
 
   return reading !== undefined && reading.live.length > 0
@@ -274,6 +328,8 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     isTurnRunning = true
+    alert = null
+    alertText = ''
     pace($, false)
     await kick($)
     return next(e)
@@ -320,6 +376,29 @@ export const register: Register = (on, options) => {
     }
   })
 
+  // An error OmniRoute answered before any provider saw the request never
+  // reaches its call log; Claude Code shows it on the spinner while it retries.
+  on('ui.render', { component: 'Spinner' }, ($, e, next) => {
+    const text = e.props.message ?? ''
+    if (text !== alertText) {
+      alertText = text
+      void $.clock
+        .now()
+        .then(now => {
+          const seen = parseEngineError(text, now)
+          if (seen !== null) {
+            const firstSeen = alert !== null && alert.summary === seen.summary ? alert.at : now
+            alert = { ...seen, at: firstSeen }
+            lastKickAt = 0
+            return kick($)
+          }
+          return undefined
+        })
+        .catch(quiet)
+    }
+    return next(e)
+  })
+
   // And each NIM request is held just long enough to stay under 39 a minute.
   on('turn.step', async function* ($, e, next) {
     stepNvidia = isNvidia(null, e.model)
@@ -349,7 +428,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const panel = await read($, combosPanel)
     const now = (await read($, snapshot)).at
 
@@ -382,6 +461,10 @@ export const register: Register = (on, options) => {
           <Text dimColor>{`· updated ${age < 2000 ? 'now' : `${fmtMs(age)} ago`}`}</Text>
         </Box>
         <Text dimColor>● fine  ● 60%+  ● 85%+  ✗ locked  ○ no limit data</Text>
+        <Box key="refresh" gap={1}>
+          <Button key="refresh-limits" label="Refresh limits" hotkey="r" onPress={() => refreshLimits($)} />
+          {panel.refresh !== null && <Text dimColor>{panel.refresh}</Text>}
+        </Box>
         {panel.combos.length === 0 && <Text dimColor>No combos in OmniRoute.</Text>}
         {panel.combos.map(combo => (
           <Box key={`c-${combo.name}`} flexDirection="column" marginTop={1}>
@@ -488,14 +571,32 @@ export const register: Register = (on, options) => {
       glyph = { text: '●', color: LIVE }
       line = liveSegs(first, snap.at, snap.live.length - 1)
       connectionId = first.connectionId
+    } else if (snap.alert !== null) {
+      // Refused before any provider saw it: say why, naming the account.
+      const a = snap.alert
+      const nameOf = (id: string) =>
+        Object.entries(names).find(([full]) => full.startsWith(id))?.[1] ?? `${id.slice(0, 8)}…`
+      const detail = a.detail?.replace(/conn:([0-9a-z-]+)…?/gi, (_, id: string) => nameOf(id)) ?? null
+      glyph = { text: '✗', color: POOR }
+      line = [
+        { text: `${a.status} ${a.summary}`, color: POOR },
+        ...(detail ? [{ text: ' · ', dim: true }, { text: detail, color: POOR }] : []),
+        ...(a.attempt ? [{ text: ' · ', dim: true }, { text: `retry ${a.attempt}`, dim: true }] : []),
+        { text: ' · ', dim: true },
+        { text: 'nothing reached a provider', dim: true },
+      ]
     } else if (last !== null) {
       const failed = isFailed(last)
       glyph = { text: failed ? '✗' : '✓', color: failed ? POOR : GOOD }
       line = lastSegs(last)
       connectionId = last.connectionId
+    } else if (snap.hot.length > 0) {
+      line = [{ text: 'OmniRoute · no requests yet this session · accounts at a limit:', color: FAIR }]
     }
 
     const windows = connectionId !== null ? (snap.quotas[connectionId] ?? []) : []
+    // No request names an account: show the ones at a limit instead.
+    const hot = windows.length === 0 ? snap.hot.slice(0, 3) : []
     const t = snap.tally
     const showMeters = e.props.maxRows >= 2
 
@@ -509,6 +610,17 @@ export const register: Register = (on, options) => {
                 <Text color={percentTone(w.percent)}>
                   {w.title} {glyphFor(w.percent / 100)} {Math.round(w.percent)}%
                 </Text>
+              </Box>
+            ))}
+            {hot.map(w => (
+              <Box key={`hot-${w.connectionId}-${w.title}`}>
+                <Text dimColor>{`${w.name} `}</Text>
+                <Text color={percentTone(w.percent)}>
+                  {`${w.title} ${glyphFor(w.percent / 100)} ${Math.round(w.percent)}%`}
+                </Text>
+                {untilReset(w.resetsAt, snap.at) !== null && (
+                  <Text dimColor>{` resets ${untilReset(w.resetsAt, snap.at)}`}</Text>
+                )}
               </Box>
             ))}
             <Box key="req">
