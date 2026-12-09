@@ -6,9 +6,11 @@ is doing in the band right above the prompt, using the meters idea from
 DubLow's [`usage-rings`](https://github.com/DubLow-Digital/Dublow_Claude_Mods/tree/main/mods/usage-rings):
 
 ```
-⇄ ● gemini-2.5-pro → gemini-cli/personal · combo fast-free · ↑9.0k ↓312 · 3.1s
-1D ● 90%   REQ 14   TOK ↑1.2M ↓40k
+⇄ ● gemini-cli · combo fast-free · ↑9.0k ↓312 · 3.1s
+gemini-cli 1D ● 90% resets in 5h 12m · REQ 14 · TOK ↑1.2M ↓40k · 12/min   Combos
 ```
+
+The main bar names the **provider only**: no model, no account.
 
 **Row one is the request.**
 
@@ -43,7 +45,26 @@ and the timings go first.
   retry line instead, and names the account:
   `✗ 503 OmniRoute skipped every combo target · weekly 100% max-plan · retry 6/8 · nothing reached a provider`.
 
-**Row two is the meters.**
+**Row two is the meters.** It shows **one limit**, the one that matters for
+what is running:
+
+- An **NVIDIA NIM** route shows its calls a minute (` NIM n/39 `). NIM's
+  limit is a request rate (40 a minute on the free tier, as reported by
+  NVIDIA's developer forums) rather than a quota window.
+- Any other route shows **the routed account's fullest window**, named by
+  provider, with when it resets: `grok-cli 7D ● 92% resets in 5d`. When two
+  windows are equally full, the shorter period wins (1D before 7D).
+- When nothing names an account, it shows each provider that's at a limit
+  (85% or more), one per provider.
+
+About Grok's `7D`: OmniRoute's Grok CLI fetcher reads xAI's billing
+`creditUsagePercent` and files it as `weekly`, reset at the end of the
+current billing period. Since June 2026 SuperGrok plans use one **weekly**
+pool shared across Chat, Imagine, Voice and Build, so `7D` is right for them.
+Legacy (Cursor-era) Grok plans reset **monthly**. OmniRoute still calls
+those `weekly`, so trust the `resets in` time over the label. `BUILD` is
+Grok Build's share of the same pool, not a separate limit.
+
 
 - The quota windows of the account that request went to, drawn the same way
   as `usage-rings`: a title, a circle filled to the nearest quarter, and the
@@ -91,11 +112,11 @@ OmniRoute combo, with the one routing your requests first and marked
 ```
 Combos · 1 at a limit · 1 near a limit · updated now
 fast-free ● in use
-  ● claude-sonnet-4-5    anthropic  · 1/min · 1 calls · ↑12k ↓420
+  ● anthropic  · 1/min · 1 calls · ↑12k ↓420
       work  5H ● 90%  7D ◔ 30%  · 1 running · 0 queued
-  ● meta/llama-3.3-70b   nvidia  ·  NIM 24/39  · 24 calls · ↑295k ↓10k
+  ● nvidia  ·  NIM 24/39  · 24 calls · ↑295k ↓10k
       nim-key  no quota data · 0 running · 2 queued
-  ✗ gemini-2.5-pro       gemini-cli  · 0/min · 0 calls · ↑0 ↓0
+  ✗ gemini-cli  · 0/min · 0 calls · ↑0 ↓0
       locked out: rate_limit, 2m 00s left
   ○ → backup
 ```
@@ -116,6 +137,8 @@ fast-free ● in use
 - **Limits:** one line per account the model can use, with its quota windows
   as meters plus what OmniRoute is running and queueing on it right now. A
   lockout shows its reason and how long it has left.
+- Rows lead with the **provider**. When one combo has two models on the same
+  provider, a dim model hint follows so the rows can be told apart.
 - A nested combo shows as `→ name`, and its own models are listed under that
   combo.
 

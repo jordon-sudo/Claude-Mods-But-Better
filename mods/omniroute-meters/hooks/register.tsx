@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import { hotWindows, parseEngineError, untilReset } from './alerts'
+import { hotWindows, parseEngineError, primaryWindow, untilReset } from './alerts'
 import { buildComboViews, combosUrl, rateLimitsUrl, readCombos, readRateLimits, usageByModel } from './combos'
 import { getJson, readCalls, resolveGateway } from './gateway'
 import type { Gateway } from './gateway'
@@ -23,12 +23,13 @@ import {
   fmtMs,
   fmtTokens,
   isFailed,
+  join,
   lastSegs,
   liveSegs,
-  modelTone,
   percentTone,
   providerTone,
   rateTone,
+  shortModel,
 } from './palette'
 import type { Seg } from './palette'
 import type { ComboPanel, EngineAlert, OmniSnapshot, QuotaWindow, StepHealth } from '../types'
@@ -60,6 +61,9 @@ const combosPanel = atom(
   { at: 0, reach: 'idle', combos: [], refresh: null } as ComboPanel,
   { shape: 'combos-2' },
 )
+
+/** The main bar names the provider alone: no model, no account. */
+const PROVIDER_ONLY = { model: false, account: false } as const
 
 /** The combos pane, and how often it rereads while open. */
 const PANE = 'omniroute-combos'
@@ -99,6 +103,7 @@ const isNimActive = () => routedNvidia || stepNvidia
 let alert: EngineAlert | null = null
 let alertText = ''
 let names: Record<string, string> = {}
+let providers: Record<string, string> = {}
 
 /** Background reads that outlive their session (a reload, the end) fail quietly. */
 const quiet = () => undefined
@@ -210,7 +215,9 @@ async function readOnce($: EngineInterface) {
       limitsReadAt = now
     }
     if (rates.reach === 'up') {
-      names = Object.fromEntries(readRateLimits(rates.body).connections.map(c => [c.id, c.name]))
+      const conns = readRateLimits(rates.body).connections
+      names = Object.fromEntries(conns.map(c => [c.id, c.name]))
+      providers = Object.fromEntries(conns.map(c => [c.id, c.provider]))
     }
   }
 
@@ -242,7 +249,7 @@ async function readOnce($: EngineInterface) {
     quotas: quotas ?? held.quotas,
     rate: reading !== undefined || nim ? rate : held.rate,
     alert,
-    hot: hotWindows(quotas ?? held.quotas, names),
+    hot: hotWindows(quotas ?? held.quotas, names, providers),
   }))
 
   return reading !== undefined && reading.live.length > 0
@@ -479,11 +486,15 @@ export const register: Register = (on, options) => {
                 <Box key={`s-${combo.name}-${step.id}`} flexDirection="column">
                   <Box>
                     <Text color={mark.color}>{`  ${mark.glyph} `}</Text>
-                    <Text bold color={step.kind === 'combo-ref' ? undefined : modelTone(step.title)}>
-                      {step.title}
-                    </Text>
-                    {step.provider !== null && step.kind === 'model' && (
-                      <Text color={providerTone(step.provider)}>{`  ${step.provider}`}</Text>
+                    {step.kind === 'model' && step.provider !== null ? (
+                      <Box>
+                        <Text bold color={providerTone(step.provider)}>{step.provider}</Text>
+                        {combo.steps.some(o => o !== step && o.kind === 'model' && o.provider === step.provider) && (
+                          <Text dimColor>{` ${shortModel(step.title)}`}</Text>
+                        )}
+                      </Box>
+                    ) : (
+                      <Text bold>{step.title}</Text>
                     )}
                     {step.kind !== 'combo-ref' && (
                       <Box>
@@ -545,7 +556,7 @@ export const register: Register = (on, options) => {
     const columns = Math.max(24, e.props.bodyColumns)
     const draw = (segs: Seg[]) =>
       segs.map((s, i) => (
-        <Text key={`s${i}`} color={s.color} dimColor={s.dim === true}>
+        <Text key={`s${i}`} color={s.color} dimColor={s.dim === true} backgroundColor={s.bg} bold={s.bold}>
           {s.text}
         </Text>
       ))
@@ -569,13 +580,13 @@ export const register: Register = (on, options) => {
 
     if (first !== undefined) {
       glyph = { text: '●', color: LIVE }
-      line = liveSegs(first, snap.at, snap.live.length - 1)
+      line = liveSegs(first, snap.at, snap.live.length - 1, PROVIDER_ONLY)
       connectionId = first.connectionId
     } else if (snap.alert !== null) {
       // Refused before any provider saw it: say why, naming the account.
       const a = snap.alert
       const nameOf = (id: string) =>
-        Object.entries(names).find(([full]) => full.startsWith(id))?.[1] ?? `${id.slice(0, 8)}…`
+        Object.entries(providers).find(([full]) => full.startsWith(id))?.[1] ?? `${id.slice(0, 8)}…`
       const detail = a.detail?.replace(/conn:([0-9a-z-]+)…?/gi, (_, id: string) => nameOf(id)) ?? null
       glyph = { text: '✗', color: POOR }
       line = [
@@ -588,65 +599,59 @@ export const register: Register = (on, options) => {
     } else if (last !== null) {
       const failed = isFailed(last)
       glyph = { text: failed ? '✗' : '✓', color: failed ? POOR : GOOD }
-      line = lastSegs(last)
+      line = lastSegs(last, PROVIDER_ONLY)
       connectionId = last.connectionId
     } else if (snap.hot.length > 0) {
-      line = [{ text: 'OmniRoute · no requests yet this session · accounts at a limit:', color: FAIR }]
+      line = [{ text: 'OmniRoute · no requests yet this session · at a limit:', color: FAIR }]
     }
 
     const windows = connectionId !== null ? (snap.quotas[connectionId] ?? []) : []
-    // No request names an account: show the ones at a limit instead.
-    const hot = windows.length === 0 ? snap.hot.slice(0, 3) : []
+    const routedProvider = first?.provider ?? (snap.alert === null ? last?.provider : undefined) ?? null
     const t = snap.tally
     const showMeters = e.props.maxRows >= 2
+
+    // The one limit that matters for what is running: NIM's calls a minute,
+    // else the routed account's fullest window, else every provider at a limit.
+    const limitSegs = (provider: string, w: { title: string; percent: number; resetsAt: string | null }): Seg[] => {
+      const reset = untilReset(w.resetsAt, snap.at)
+      return [
+        { text: `${provider} `, color: providerTone(provider) },
+        { text: `${w.title} ${glyphFor(w.percent / 100)} ${Math.round(w.percent)}%`, color: percentTone(w.percent) },
+        ...(reset !== null ? [{ text: ` resets ${reset}`, dim: true }] : []),
+      ]
+    }
+    const top = primaryWindow(windows)
+    const limits: Seg[][] =
+      routedProvider !== null && isNvidia(routedProvider)
+        ? []
+        : top !== null && routedProvider !== null
+          ? [limitSegs(routedProvider, top)]
+          : snap.hot.slice(0, 2).map(w => limitSegs(w.provider, w))
+
+    const rateSeg: Seg = snap.rate.isNvidia
+      ? { text: ` NIM ${snap.rate.perMinute}/${NIM_PER_MINUTE} `, color: rateTone(snap.rate.perMinute), bg: NIM_HIGHLIGHT, bold: true }
+      : { text: `${snap.rate.perMinute}/min`, color: rateTone(snap.rate.perMinute) }
+
+    const meters = join([
+      ...limits,
+      [{ text: 'REQ ', dim: true }, { text: String(t.requests) }],
+      t.errors > 0 ? [{ text: `ERR ${t.errors}`, color: POOR }] : null,
+      [
+        { text: 'TOK ', dim: true },
+        { text: `↑${fmtTokens(t.tokensIn)}`, color: TOKENS_IN },
+        { text: ' ' },
+        { text: `↓${fmtTokens(t.tokensOut)}`, color: TOKENS_OUT },
+      ],
+      [rateSeg],
+    ])
 
     return (
       <Box flexDirection="column">
         <Box>{draw(fit([{ text: '⇄ ', dim: true }, glyph, { text: ' ' }, ...line], columns))}</Box>
         {showMeters && (
-          <Box gap={2}>
-            {windows.map(w => (
-              <Box key={w.key}>
-                <Text color={percentTone(w.percent)}>
-                  {w.title} {glyphFor(w.percent / 100)} {Math.round(w.percent)}%
-                </Text>
-              </Box>
-            ))}
-            {hot.map(w => (
-              <Box key={`hot-${w.connectionId}-${w.title}`}>
-                <Text dimColor>{`${w.name} `}</Text>
-                <Text color={percentTone(w.percent)}>
-                  {`${w.title} ${glyphFor(w.percent / 100)} ${Math.round(w.percent)}%`}
-                </Text>
-                {untilReset(w.resetsAt, snap.at) !== null && (
-                  <Text dimColor>{` resets ${untilReset(w.resetsAt, snap.at)}`}</Text>
-                )}
-              </Box>
-            ))}
-            <Box key="req">
-              <Text dimColor>REQ </Text>
-              <Text>{t.requests}</Text>
-            </Box>
-            {t.errors > 0 && (
-              <Box key="err">
-                <Text color={POOR}>ERR {t.errors}</Text>
-              </Box>
-            )}
-            <Box key="tok">
-              <Text dimColor>TOK </Text>
-              <Text color={TOKENS_IN}>↑{fmtTokens(t.tokensIn)}</Text>
-              <Text> </Text>
-              <Text color={TOKENS_OUT}>↓{fmtTokens(t.tokensOut)}</Text>
-            </Box>
-            <Box key="rate">
-              {snap.rate.isNvidia ? (
-                <Text color={rateTone(snap.rate.perMinute)} backgroundColor={NIM_HIGHLIGHT} bold>
-                  {` NIM ${snap.rate.perMinute}/${NIM_PER_MINUTE} `}
-                </Text>
-              ) : (
-                <Text color={rateTone(snap.rate.perMinute)}>{`${snap.rate.perMinute}/min`}</Text>
-              )}
-            </Box>
+          <Box>
+            {draw(fit(meters, Math.max(12, columns - 10)))}
+            <Text> </Text>
             <Button key="combos" label="Combos" hotkey="c" dimColor onPress={() => openCombos($)} />
           </Box>
         )}

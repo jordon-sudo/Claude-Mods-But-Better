@@ -163,6 +163,13 @@ export const readCallLogs = (body: unknown, sinceMs: number, now = 0): CallLogRe
  */
 export const titleFor = (key: string): string => {
   const k = key.toLowerCase()
+  // A provider's per-product share of a pool (Grok's `product_grok_build`):
+  // the product, not the period, which is the pool's own.
+  if (k.startsWith('product_')) {
+    const product = k.slice('product_'.length)
+    if (product.includes('build')) return 'BUILD'
+    return product.replace(/[^a-z0-9]/g, '').slice(0, 5).toUpperCase() || 'PROD'
+  }
   if (/(^|[^0-9])5\s*h|five|session|hourly/.test(k)) return '5H'
   if (/7\s*d|week|seven/.test(k)) return '7D'
   if (/month|30\s*d/.test(k)) return 'MO'

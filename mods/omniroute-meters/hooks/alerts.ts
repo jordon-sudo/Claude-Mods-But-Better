@@ -54,14 +54,50 @@ export const parseEngineError = (message: string | null | undefined, at: number)
 export const hotWindows = (
   quotas: Record<string, QuotaWindow[]>,
   names: Record<string, string>,
-): HotWindow[] =>
-  Object.entries(quotas)
-    .flatMap(([connectionId, windows]) =>
-      windows
-        .filter(w => w.percent >= HOT_PERCENT)
-        .map(w => ({ connectionId, name: names[connectionId] ?? connectionId.slice(0, 8), title: w.title, percent: w.percent, resetsAt: w.resetsAt })),
-    )
-    .sort((a, b) => b.percent - a.percent)
+  providers: Record<string, string> = {},
+): HotWindow[] => {
+  const all = Object.entries(quotas).flatMap(([connectionId, windows]) => {
+    const top = primaryWindow(windows)
+    return top !== null && top.percent >= HOT_PERCENT
+      ? [{
+          connectionId,
+          name: names[connectionId] ?? connectionId.slice(0, 8),
+          provider: providers[connectionId] ?? names[connectionId] ?? connectionId.slice(0, 8),
+          title: top.title,
+          percent: top.percent,
+          resetsAt: top.resetsAt,
+        }]
+      : []
+  })
+  // One per provider: its fullest account.
+  const byProvider = new Map<string, HotWindow>()
+  for (const w of all) {
+    const held = byProvider.get(w.provider)
+    if (held === undefined || w.percent > held.percent) byProvider.set(w.provider, w)
+  }
+  return [...byProvider.values()].sort((a, b) => b.percent - a.percent)
+}
+
+/** Shorter periods first when two windows are as full. */
+const PERIOD_RANK: Record<string, number> = { MIN: 0, '5H': 1, '1D': 2, '7D': 3, MO: 4 }
+
+/**
+ * The one limit that matters for an account: its fullest window, the
+ * shorter period when two are as full (a 1D at 90% before a 7D at 90%), and
+ * a period before a product's share of it (Grok's 7D before its BUILD).
+ */
+export const primaryWindow = (windows: readonly QuotaWindow[]): QuotaWindow | null => {
+  let best: QuotaWindow | null = null
+  const rank = (w: QuotaWindow) => PERIOD_RANK[w.title] ?? 5
+  for (const w of windows) {
+    if (
+      best === null ||
+      Math.round(w.percent) > Math.round(best.percent) ||
+      (Math.round(w.percent) === Math.round(best.percent) && rank(w) < rank(best))
+    ) best = w
+  }
+  return best
+}
 
 /** `in 2d 4h`, `in 35m`: until a window resets. */
 export const untilReset = (resetsAt: string | null, now: number): string | null => {

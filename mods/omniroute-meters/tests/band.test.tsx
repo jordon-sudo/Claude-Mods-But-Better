@@ -6,7 +6,7 @@ import { originOf, percentUsedOf, readCallLogs, readProviderLimits, titleFor } f
 import { durationTone, fit, lastSegs, plain, providerTone, rateTone, ttftTone } from '../hooks/palette'
 import { MAX_WAIT_MS, NEW_PACER, NIM_GUIDANCE, SPACING_MS, plan } from '../hooks/nim'
 import { isNvidia } from '../hooks/omniroute'
-import { hotWindows, parseEngineError } from '../hooks/alerts'
+import { hotWindows, parseEngineError, primaryWindow } from '../hooks/alerts'
 import { buildComboViews, readCombos, readRateLimits, usageByModel } from '../hooks/combos'
 
 const NOW = 1_700_000_000_000
@@ -186,7 +186,7 @@ test('quota windows get short titles and a percent used', () => {
 
 // --- the band ------------------------------------------------------------
 
-test('a request in flight shows its model, route, combo and tokens', async ($, on) => {
+test('a request in flight shows its provider (no model), combo and tokens', async ($, on) => {
   engine(on, { logs: { status: 200, body: [inFlight(), done()] }, limits: { status: 200, body: LIMITS } })
   await start($)
 
@@ -194,11 +194,13 @@ test('a request in flight shows its model, route, combo and tokens', async ($, o
   const shown = textOf(await ui.drawn())
 
   expect(shown).toContain('●')
-  expect(shown).toContain('gemini-2.5-pro → gemini-cli/personal')
+  expect(shown).toContain('⇄ ● gemini-cli · combo fast-free')
+  expect(shown).not.toContain('gemini-2.5-pro')
+  expect(shown).not.toContain('personal')
   expect(shown).toContain('combo fast-free')
   expect(shown).toContain('↑9.0k ↓0')
   // The routed connection's daily window: 90% used, full and red.
-  expect(shown).toContain('1D ● 90%')
+  expect(shown).toContain('gemini-cli 1D ● 90%')
   expect(shown).toContain('REQ 1')
   await ui.unmount()
 })
@@ -212,11 +214,13 @@ test('between requests the newest finished one shows, with its quota meters', as
   const shown = textOf(drawn)
 
   expect(shown).toContain('✓')
-  expect(shown).toContain('claude-sonnet-4-5 → anthropic/work')
+  expect(shown).toContain('⇄ ✓ anthropic · ')
+  expect(shown).not.toContain('claude-sonnet')
   expect(shown).toContain('4.2s')
   expect(shown).toContain('ttft 850ms')
-  expect(shown).toContain('5H ◑ 42%')
-  expect(shown).toContain('7D ◔ 30%')
+  expect(shown).toContain('anthropic 5H ◑ 42%')
+  // One limit: the fullest window.
+  expect(shown).not.toContain('7D')
   expect(collect(drawn, 'Text').map(one => one.props?.color)).toContain('#2ec4b6')
   await ui.unmount()
 })
@@ -269,8 +273,8 @@ test('every surface draws the same rows', async ($, on) => {
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
     const shown = textOf(await ui.drawn())
-    expect(shown).toContain('claude-sonnet-4-5 → anthropic/work')
-    expect(shown).toContain('5H ◑ 42%')
+    expect(shown).toContain('⇄ ✓ anthropic')
+    expect(shown).toContain('anthropic 5H ◑ 42%')
     await ui.unmount()
   }
 })
@@ -300,8 +304,7 @@ test('each piece of the line has its own colour', async ($, on) => {
   const texts = collect(await ui.drawn(), 'Text')
   const colorOf = (s: string) => texts.find(one => textOf(one) === s)?.props?.color
 
-  expect(colorOf('claude-sonnet-4-5')).toBe('#d97757') // a Claude model
-  expect(colorOf('anthropic')).toBe('#d97757') // its provider
+  expect(colorOf('anthropic')).toBe('#d97757') // the provider
   expect(colorOf('↑12k')).toBe('#7cc8ff') // tokens in
   expect(colorOf('↓420')).toBe('#9ece6a') // tokens out
   expect(colorOf('42.0s')).toBe('#ff3b3b') // a very slow request
@@ -576,12 +579,14 @@ test('the pane lists every combo model with its usage and limits', async ($, on)
 
     expect(shown).toContain('fast-free')
     expect(shown).toContain('● in use')
-    expect(shown).toContain('claude-sonnet-4-5-20250929')
+    // Rows lead with the provider; the model is left out.
+    expect(shown).toContain('● anthropic')
+    expect(shown).not.toContain('claude-sonnet')
     expect(shown).toContain('5H ● 90%')
     expect(shown).toContain(' NIM 24/39 ')
     expect(shown).toContain('locked out: rate_limit, 2m 00s left')
     expect(shown).toContain('→ backup')
-    expect(shown).toContain('deepseek-chat')
+    expect(shown).toContain('○ openrouter')
     expect(shown).toContain('at a limit')
     const nim = collect(drawn, 'Text').find(one => textOf(one) === ' NIM 24/39 ')
     expect(nim?.props?.backgroundColor).toBe('#ffffff')
@@ -642,12 +647,13 @@ test('a request OmniRoute refused shows red, naming the account, not "no request
   const shown = textOf(drawn)
   expect(shown).toContain('✗')
   expect(shown).toContain('503 OmniRoute skipped every combo target')
-  expect(shown).toContain('weekly 100% max-plan')
+  expect(shown).toContain('weekly 100% claude')
   expect(shown).toContain('retry 6/8')
   expect(shown).toContain('nothing reached a provider')
   expect(shown).not.toContain('no requests yet')
   // And the account itself, on the meters row, with when it resets.
-  expect(shown).toContain('max-plan 7D ● 100% resets in 2d 1h')
+  expect(shown).toContain('claude 7D ● 100% resets in 2d 1h')
+  expect(shown).not.toContain('max-plan')
   await ui.unmount()
 })
 
@@ -660,8 +666,8 @@ test('accounts at a limit show even before any request', async ($, on) => {
   await start($)
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const shown = textOf(await ui.drawn())
-  expect(shown).toContain('accounts at a limit')
-  expect(shown).toContain('max-plan 7D ● 100%')
+  expect(shown).toContain('at a limit')
+  expect(shown).toContain('claude 7D ● 100%')
   await ui.unmount()
 })
 
@@ -684,5 +690,52 @@ test('Refresh limits asks OmniRoute to fetch them again', async ($, on) => {
   await ui.press({ key: 'refresh-limits' } as never)
   expect(posts).toEqual(['http://localhost:20128/api/usage/provider-limits'])
   expect(textOf(await ui.drawn())).toContain('Limits refreshed.')
+  await ui.unmount()
+})
+
+test('Grok reads as one 7D pool, with its Build share titled BUILD', () => {
+  // As OmniRoute's grokCli fetcher writes it: the pool is `weekly`, each product `product_<name>`.
+  const q = readProviderLimits({
+    caches: { g: { quotas: { weekly: { remainingPercentage: 8, resetAt: null }, product_grok_build: { remainingPercentage: 8, resetAt: null } } } },
+  })
+  expect(q.g?.map(w => w.title)).toEqual(['7D', 'BUILD'])
+  expect(primaryWindow(q.g ?? [])?.title).toBe('7D')
+})
+
+test('the limit shown is the fullest, the shorter period on a tie', () => {
+  const w = (title: string, percent: number) => ({ key: title, title, percent, resetsAt: null })
+  expect(primaryWindow([w('7D', 50), w('1D', 90)])?.title).toBe('1D')
+  expect(primaryWindow([w('7D', 90), w('1D', 90)])?.title).toBe('1D')
+  expect(primaryWindow([w('7D', 95), w('5H', 20)])?.title).toBe('7D')
+  expect(primaryWindow([])).toBeNull()
+})
+
+test('an NVIDIA route shows its calls a minute, not a quota window', async ($, on) => {
+  engine(on, {
+    logs: { status: 200, body: nimRows(12) },
+    limits: { status: 200, body: { caches: { cn: { quotas: { monthly: { remainingPercentage: 50 } } } } } },
+  })
+  await start($)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const shown = textOf(await ui.drawn())
+  expect(shown).toContain('⇄ ● nvidia')
+  expect(shown).toContain(' NIM 12/39 ')
+  expect(shown).not.toContain('MO ')
+  await ui.unmount()
+})
+
+test('two models of one provider in a combo keep a model hint', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  engine(on, {
+    logs: { status: 200, body: [] },
+    combos: { status: 200, body: { combos: [{ name: 'duo', models: ['anthropic/claude-sonnet-4-5', 'anthropic/claude-haiku-4-5'] }] } },
+    rates: { status: 200, body: RATES },
+  })
+  await start($)
+  await $.command.run({ ...RUN, args: 'combos' })
+  const ui = await $.ui.mount({ ...COMBO_PANE, surface: 'terminal' })
+  const shown = textOf(await ui.drawn())
+  expect(shown).toContain('anthropic claude-sonnet-4-5')
+  expect(shown).toContain('anthropic claude-haiku-4-5')
   await ui.unmount()
 })

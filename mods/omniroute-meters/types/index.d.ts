@@ -117,6 +117,8 @@ export type HotWindow = {
   connectionId: string
   /** The account's name, or the start of its id. */
   name: string
+  /** The account's provider, e.g. `grok-cli`: what the band names it by. */
+  provider: string
   title: string
   percent: number
   resetsAt: string | null

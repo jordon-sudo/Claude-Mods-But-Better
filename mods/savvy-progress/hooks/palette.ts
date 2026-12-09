@@ -28,7 +28,7 @@ export const TOKENS_OUT = '#9ece6a'
 export const COMBO = '#ff79c6'
 
 /** One coloured piece of a line. */
-export type Seg = { text: string; color?: string; dim?: boolean }
+export type Seg = { text: string; color?: string; dim?: boolean; bg?: string; bold?: boolean }
 
 /** Quota fill: green under 60%, amber to 85%, red above. */
 export const percentTone = (percent: number): string =>
@@ -102,12 +102,19 @@ export const shortModel = (model: string): string =>
 const hasAccount = (provider: string, account: string) =>
   account !== '' && account !== 'unknown' && account !== provider
 
-/** `model → provider/account`, coloured. */
-export const routeSegs = (one: { model: string; provider: string; account: string }): Seg[] => [
-  { text: shortModel(one.model), color: modelTone(one.model) },
-  { text: ' → ', dim: true },
+/** What a request's line names: by default the model, the provider and the account. */
+export type RouteParts = { model?: boolean; account?: boolean }
+
+/** `model → provider/account`, coloured; `{ model: false, account: false }` is the provider alone. */
+export const routeSegs = (
+  one: { model: string; provider: string; account: string },
+  parts: RouteParts = {},
+): Seg[] => [
+  ...(parts.model === false
+    ? []
+    : [{ text: shortModel(one.model), color: modelTone(one.model) }, { text: ' → ', dim: true }]),
   { text: one.provider, color: providerTone(one.provider) },
-  ...(hasAccount(one.provider, one.account) ? [{ text: `/${one.account}`, dim: true }] : []),
+  ...(parts.account !== false && hasAccount(one.provider, one.account) ? [{ text: `/${one.account}`, dim: true }] : []),
 ]
 
 const SEP: Seg = { text: ' · ', dim: true }
@@ -125,10 +132,10 @@ export const join = (groups: (Seg[] | null)[]): Seg[] =>
     .flatMap((g, i) => (i === 0 ? g : [SEP, ...g]))
 
 /** A request in flight: its route, combo, live tokens and how long so far. */
-export const liveSegs = (call: LiveCall, now: number, more = 0): Seg[] => {
+export const liveSegs = (call: LiveCall, now: number, more = 0, parts: RouteParts = {}): Seg[] => {
   const ms = Math.max(0, now - call.startedAt)
   return join([
-    routeSegs(call),
+    routeSegs(call, parts),
     call.combo ? [{ text: `combo ${call.combo}`, color: COMBO }] : null,
     tokenSegs(call.tokensIn, call.tokensOut),
     [{ text: fmtMs(ms), color: durationTone(ms) }],
@@ -139,10 +146,10 @@ export const liveSegs = (call: LiveCall, now: number, more = 0): Seg[] => {
 export const isFailed = (call: LastCall): boolean => call.status >= 400 || call.error !== null
 
 /** The newest finished request: its route, combo, any error, tokens and timings. */
-export const lastSegs = (call: LastCall): Seg[] => {
+export const lastSegs = (call: LastCall, parts: RouteParts = {}): Seg[] => {
   const failed = isFailed(call)
   return join([
-    routeSegs(call),
+    routeSegs(call, parts),
     call.combo ? [{ text: `combo ${call.combo}`, color: COMBO }] : null,
     failed
       ? [{ text: `${call.status || 'error'}${call.error ? ` ${call.error}` : ''}`, color: POOR }]
