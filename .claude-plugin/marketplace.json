@@ -1,0 +1,24 @@
+{
+  "name": "claude-mods-but-better",
+  "owner": {
+    "name": "jordon-sudo"
+  },
+  "plugins": [
+    {
+      "name": "enhance-prompt",
+      "source": "./mods/enhance-prompt"
+    },
+    {
+      "name": "savvy-progress",
+      "source": "./mods/savvy-progress"
+    },
+    {
+      "name": "ponytail",
+      "source": "./mods/ponytail"
+    },
+    {
+      "name": "i-have-adhd",
+      "source": "./mods/i-have-adhd"
+    }
+  ]
+}
