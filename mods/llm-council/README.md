@@ -65,8 +65,9 @@ named by the model that served it. With no combo set, `/council-setup members
 /council <question>
 ```
 
-`/council` is a skill that only you can run: Claude can't invoke it, and the
-council tool only exists during the turn `/council` starts. Claude reads the
+`/council` is a skill that only you can run: Claude can't invoke it. The
+council tool is always listed, but it refuses to run except once in the turn
+`/council` starts. Claude reads the
 code it needs, writes its own answer, calls the council once, and reports:
 
 - the chairman's verdict;
@@ -111,8 +112,17 @@ Depending on your other plugins, Claude Code may list the skill as
 - `hooks/council.ts`: the three stages as pure functions, which hold the
   prompts, the anonymous labels, the ranking parser and the report.
 - `skills/council/SKILL.md`: the `/council` skill, which only you can run.
-- `hooks/register.tsx`: the lock (the tool exists only during a `/council`
+- `hooks/register.tsx`: the lock (the tool runs only once per `/council`
   turn), `/council-setup`, the free-combo builder, the OmniRoute calls and
   the pane.
 - `types/index.d.ts`: the last run, which the pane draws.
 - `tests/council.test.tsx`: a whole council against a fake OmniRoute.
+
+## If Claude says the council is "unavailable" or "disconnected"
+
+The council isn't an MCP server you connect: the mod supplies the tool. Before
+0.2.2 the tool only appeared partway through the `/council` turn, so Claude
+sometimes missed it and called it disconnected. Update the plugin and restart
+Claude Code. If it still fails, run `/council-setup members` to check the
+council has members, and `/council-setup ask <question>` to test OmniRoute
+without Claude.

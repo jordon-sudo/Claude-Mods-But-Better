@@ -68,7 +68,7 @@ test('thinking is stripped, lists are split, and Claude models are spotted', () 
 type Sent = { model: string; system: string; user: string }
 
 /** Each model answers by stage; reviewers always rank the proposal last. */
-type Api = { combos?: unknown; free?: unknown; rates?: unknown; posted?: unknown[]; prompts?: string[] }
+type Api = { combos?: unknown; free?: unknown; rates?: unknown; posted?: unknown[]; prompts?: string[]; messages?: unknown[]; registered?: string[] }
 
 const engine = (on: On, store: Record<string, unknown>, sent: Sent[], failing: string[] = [], api: Api = {}) => {
   on('prompt.submit', (_, e) => {
@@ -83,7 +83,11 @@ const engine = (on: On, store: Record<string, unknown>, sent: Sent[], failing: s
     store[e.key] = e.value
     return { value: { isSet: true, version: 1 } }
   })
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__llm-council__${e.name}` } }) as never)
+  on('tool.register', (_, e) => {
+    api.registered?.push(e.name)
+    return { value: { tool: `mcp__llm-council__${e.name}` } } as never
+  })
+  on('session.messages', () => ({ value: api.messages ?? [] }) as never)
   on('command.register', () => ({ value: { command: 'council' } }))
   on('ui.status', () => ({ value: undefined }))
 
@@ -304,7 +308,7 @@ test('the pane shows each member, the blind ranking with the proposal marked, an
   await ui.unmount()
 })
 
-test('the turn /council started ends, and the tool is gone with it', async ($, on) => {
+test('the turn /council started ends, and the tool is locked again', async ($, on) => {
   const sent: Sent[] = []
   engine(on, { members: 'a/one, b/two' }, sent)
   on('turn.start', (_, e) => ({ turnId: e.turnId }) as never)
@@ -347,4 +351,30 @@ test('each /council clears the pane of the last council before the new one', asy
   expect(fresh).not.toContain('Poll or queue?')
   expect(fresh).not.toContain('VERDICT')
   expect(fresh).not.toContain('Ranked blind')
+})
+
+test('the tool is listed from the session start, so Claude never finds it missing', async ($, on) => {
+  const registered: string[] = []
+  engine(on, { members: 'a/one, b/two' }, [], [], { registered })
+  await start($)
+  expect(registered).toEqual(['council'])
+  await council($, 'Q?')
+  expect(registered).toEqual(['council'])
+})
+
+test('if the skill run was missed, the /council text in the conversation still unlocks one call', async ($, on) => {
+  const sent: Sent[] = []
+  const messages: unknown[] = [
+    { role: 'user', text: '# Convene the LLM council\n\nThe person asked the LLM council about:\n\nQ?', toolUses: [] },
+    { role: 'assistant', text: 'Reading the code.', toolUses: [] },
+  ]
+  engine(on, { members: 'a/one, b/two' }, sent, [], { messages })
+  await start($)
+  await $.tool.run({ tool: TOOL, question: 'Q?', proposal: 'MY PROPOSAL: yes.' } as never)
+  expect(sent.length).toBe(5)
+
+  // Once that call has a result, the same skill text doesn't unlock another.
+  messages.push({ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'u1', tool: TOOL, input: {}, result: 'verdict' }] })
+  const again = await $.tool.run({ tool: TOOL, question: 'Again?' } as never)
+  expect(String((again as { deny?: unknown }).deny)).toContain('only meets')
 })

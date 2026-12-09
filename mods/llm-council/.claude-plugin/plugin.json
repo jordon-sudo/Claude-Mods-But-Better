@@ -1,6 +1,6 @@
 {
   "name": "llm-council",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "An LLM council through OmniRoute, convened only by /council: other models answer the same question, rank every answer blind (Claude's own proposal included), and a chairman model writes the verdict, so Claude Code isn't only checking its own work.",
   "author": {
     "name": "jordon-sudo"

@@ -23,6 +23,9 @@ point is a check that isn't you, so do it properly:
    - `question`: the question, specific and self-contained;
    - `proposal`: your own answer, which is ranked blind against theirs;
    - `context`: what you gathered.
+   The tool comes from the llm-council mod, not from an MCP server you
+   connect. If it isn't in your tool list, look for it with ToolSearch
+   (`select:mcp__llm-council__council`) before saying it is unavailable.
 4. Report to the person:
    - the chairman's verdict;
    - where your proposal ranked;
@@ -30,4 +33,5 @@ point is a check that isn't you, so do it properly:
    - what you recommend now.
 
 Don't dismiss a point because you disagree with it: check it first. If the
-council couldn't meet (no members, OmniRoute down), say why and stop.
+council couldn't meet, quote the tool's own error (no members, OmniRoute
+down) and stop; don't guess at a cause it didn't give.

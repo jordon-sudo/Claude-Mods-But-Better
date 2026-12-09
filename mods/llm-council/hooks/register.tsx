@@ -318,7 +318,7 @@ const seatMark = (state: string): { glyph: string; color: string } =>
         ? { glyph: '–', color: '#6b6b6b' }
         : { glyph: '✗', color: '#ff3b3b' }
 
-/** The council's tool, as Claude sees it. It exists only during a turn `/council` started. */
+/** The council's tool, as Claude sees it. Always listed, so Claude never finds it missing; it only runs in a turn `/council` started. */
 const TOOL_SPEC = {
   name: 'council',
   title: 'LLM council',
@@ -346,32 +346,46 @@ const TOOL_SPEC = {
 /** Whether a slash command is this mod's /council skill, however the engine names it. */
 export const isCouncilSkill = (name: string): boolean => /(^|:)council$/i.test(name)
 
+/** A line of the /council skill's text, which the conversation holds once the skill runs. */
+export const SKILL_MARK = '# Convene the LLM council'
+
 /**
- * The lock: the tool is registered when the person runs `/council <question>`
- * and taken away once it has run or that turn ends, so Claude can't convene
- * the council on its own.
+ * The lock: the tool is always registered, but it only runs when the person
+ * ran `/council <question>`, once, in that turn. So Claude can't convene the
+ * council on its own.
  */
 let isArmed = false
 let hasTurnStarted = false
-let disposeTool: (() => Promise<void>) | null = null
 
-async function arm($: EngineInterface) {
-  if (disposeTool === null) disposeTool = (await $.tool.register(TOOL_SPEC)).dispose ?? null
+function arm() {
   isArmed = true
   hasTurnStarted = false
 }
 
-async function disarm() {
+function disarm() {
   isArmed = false
   hasTurnStarted = false
-  const dispose = disposeTool
-  disposeTool = null
-  await dispose?.().catch(() => undefined)
+}
+
+/**
+ * The fallback when prompt.submit didn't see the skill: the newest messages
+ * hold the /council skill's text, with no finished council call after it.
+ */
+async function skillPending($: EngineInterface): Promise<boolean> {
+  const rows = await $.session.messages({ last: 40 }).catch(() => null)
+  if (rows === null || 'deny' in rows) return false
+  let at = -1
+  rows.forEach((m, i) => {
+    if (m.role === 'user' && m.text.includes(SKILL_MARK)) at = i
+  })
+  if (at < 0) return false
+  const isCouncil = (tool: string) => tool === TOOL || tool === 'council'
+  return !rows.slice(at + 1).some(m => m.toolUses.some(t => isCouncil(t.tool) && t.result !== undefined))
 }
 
 /** The /council turn ended without the council meeting: say so on the pane, and lock it again. */
 async function endUnmet($: EngineInterface) {
-  await disarm()
+  disarm()
   await update($, lastRun, held =>
     held.phase === 'gathering' ? { ...held, phase: 'failed' as const, error: 'The turn ended before Claude called the council.' } : held,
   )
@@ -433,13 +447,15 @@ export const register: Register = (on, options) => {
       description: 'Set up the LLM council (/council <question> convenes it), or show the last verdict',
       argumentHint: 'combo <name> | free-combo [create] | members … | chair … | models | ask <question>',
     })
+    // Listed from the start, so the /council turn finds it connected.
+    await $.tool.register(TOOL_SPEC)
     return next(e)
   })
 
   // `/council <question>` is the skill: it alone arms the tool, for that turn.
   on('prompt.submit', async ($, e, next) => {
     if (e.command !== undefined && isCouncilSkill(e.command.name)) {
-      await arm($)
+      arm()
       // A new council: clear the last one off the pane before it opens.
       const at = await $.clock.now()
       await update($, lastRun, () => ({ ...IDLE, at, question: e.command?.args.trim() ?? '', phase: 'gathering' as const }))
@@ -462,11 +478,13 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('tool.run', { tool: TOOL }, async ($, e) => {
-    if (!isArmed) return { deny: 'The LLM council only meets when the person runs /council <question>.' }
+    if (!isArmed && !(await skillPending($))) {
+      return { deny: 'The LLM council only meets when the person runs /council <question>. Do not retry; tell them to run it.' }
+    }
     const input = e as unknown as Record<string, unknown>
     const text = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '')
     if (text('question').trim() === '') return { deny: 'The council needs a question.' }
-    await disarm()
+    disarm()
     const ran = await convene($, options, { question: text('question'), context: text('context'), proposal: text('proposal') })
     return ran.isError ? { deny: ran.text } : { result: ran.text, content: [{ type: 'text' as const, text: ran.text }] }
   })
