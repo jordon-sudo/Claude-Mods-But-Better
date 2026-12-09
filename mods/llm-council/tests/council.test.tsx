@@ -317,3 +317,34 @@ test('the turn /council started ends, and the tool is gone with it', async ($, o
   expect(String((late as { deny?: unknown }).deny)).toContain('only meets')
   expect(sent).toHaveLength(0)
 })
+
+test('each /council clears the pane of the last council before the new one', async ($, on) => {
+  engine(on, { members: 'nvidia/qwen3-coder, gemini/gemini-2.5-pro' }, [])
+  await start($)
+  await council($, 'Poll or queue?')
+  await $.tool.run({ tool: TOOL, question: 'Poll or queue?', proposal: 'MY PROPOSAL: poll.' } as never)
+
+  const PANE_PROPS = { title: 'LLM council', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} }
+  const shownNow = async () => {
+    const ui = await $.ui.mount({ plugin: 'llm-council', surface: 'terminal', component: 'Pane', requestId: 'llm-council', props: PANE_PROPS } as never)
+    const texts: string[] = []
+    const walk = (n: unknown) => {
+      if (typeof n !== 'object' || n === null) return
+      const one = n as { type?: string; children?: unknown[] }
+      if (one.type === 'Text') texts.push((one.children ?? []).filter(c => typeof c === 'string').join(''))
+      for (const c of one.children ?? []) walk(c)
+    }
+    walk(await ui.drawn())
+    await ui.unmount()
+    return texts.join('\n')
+  }
+  expect(await shownNow()).toContain('VERDICT: use a queue.')
+
+  await council($, 'Is the migration safe?')
+  const fresh = await shownNow()
+  expect(fresh).toContain('Q: Is the migration safe?')
+  expect(fresh).toContain('Claude is reading the code')
+  expect(fresh).not.toContain('Poll or queue?')
+  expect(fresh).not.toContain('VERDICT')
+  expect(fresh).not.toContain('Ranked blind')
+})

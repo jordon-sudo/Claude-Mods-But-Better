@@ -15,7 +15,8 @@ export type CouncilRun = {
   at: number
   question: string
   hasProposal: boolean
-  phase: 'idle' | 'answering' | 'reviewing' | 'chairing' | 'done' | 'failed'
+  /** `gathering`: /council ran and Claude is reading the code and writing its own answer. */
+  phase: 'idle' | 'gathering' | 'answering' | 'reviewing' | 'chairing' | 'done' | 'failed'
   seats: CouncilSeat[]
   chairman: string
   /** Best first: label, author, mean rank (null when unranked), whether it is Claude's proposal. */

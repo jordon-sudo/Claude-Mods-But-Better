@@ -75,6 +75,10 @@ code it needs, writes its own answer, calls the council once, and reports:
 
 Once that turn ends, or once the council has met, the tool is gone again.
 
+Each `/council` clears the pane first, so it only ever shows the council
+you just called: the new question, then each stage as it happens. If the turn
+ends without Claude calling the council, the pane says so.
+
 | Command | What it does |
 | --- | --- |
 | `/council <question>` | Claude gathers context and its own answer, then convenes the council. |

@@ -42,7 +42,7 @@ const IDLE: CouncilRun = {
   verdict: null,
   error: null,
 }
-const lastRun = atom({ plugin: 'llm-council', key: 'run' } as const, IDLE, { shape: 'run-1' })
+const lastRun = atom({ plugin: 'llm-council', key: 'run' } as const, IDLE, { shape: 'run-2' })
 
 /** Where to send requests, and with what key. */
 type Gateway = { base: string; token: string | undefined }
@@ -301,6 +301,7 @@ async function listModels($: EngineInterface, options: Readonly<Record<string, u
 
 const PHASE: Record<CouncilRun['phase'], string> = {
   idle: 'No council has met yet.',
+  gathering: 'Claude is reading the code and writing its own answer…',
   answering: 'Members are answering…',
   reviewing: 'Members are ranking the answers blind…',
   chairing: 'The chairman is writing the verdict…',
@@ -368,6 +369,14 @@ async function disarm() {
   await dispose?.().catch(() => undefined)
 }
 
+/** The /council turn ended without the council meeting: say so on the pane, and lock it again. */
+async function endUnmet($: EngineInterface) {
+  await disarm()
+  await update($, lastRun, held =>
+    held.phase === 'gathering' ? { ...held, phase: 'failed' as const, error: 'The turn ended before Claude called the council.' } : held,
+  )
+}
+
 export const COMBO_NAME = 'council-free'
 
 /** `/council-setup free-combo`: the free council OmniRoute can field, and with `create`, the combo saved and chosen. */
@@ -431,6 +440,9 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     if (e.command !== undefined && isCouncilSkill(e.command.name)) {
       await arm($)
+      // A new council: clear the last one off the pane before it opens.
+      const at = await $.clock.now()
+      await update($, lastRun, () => ({ ...IDLE, at, question: e.command?.args.trim() ?? '', phase: 'gathering' as const }))
       void $.ui.open({ id: PANE, title: 'LLM council' }).catch(() => undefined)
     }
     return next(e)
@@ -441,11 +453,11 @@ export const register: Register = (on, options) => {
     return next(e)
   })
   on('turn.complete', async ($, e, next) => {
-    if (isArmed && hasTurnStarted) await disarm()
+    if (isArmed && hasTurnStarted) await endUnmet($)
     return next(e)
   })
   on('turn.abort', async ($, e, next) => {
-    if (isArmed && hasTurnStarted) await disarm()
+    if (isArmed && hasTurnStarted) await endUnmet($)
     return next(e)
   }).catch(($, e, next) => next(e))
 
