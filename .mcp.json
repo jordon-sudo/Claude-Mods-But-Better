@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "obsidian-brain": {
+      "command": "npx",
+      "args": ["-y", "obsidian-brain@latest", "server"],
+      "env": { "VAULT_PATH": "${VAULT_PATH}" }
+    }
+  }
+}
