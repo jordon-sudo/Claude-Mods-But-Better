@@ -1,0 +1,16 @@
+{
+  "enabledPlugins": {
+    "enhance-prompt@claude-mods-but-better": true,
+    "savvy-progress@claude-mods-but-better": true,
+    "ponytail@claude-mods-but-better": true,
+    "i-have-adhd@claude-mods-but-better": true
+  },
+  "extraKnownMarketplaces": {
+    "claude-mods-but-better": {
+      "source": {
+        "source": "github",
+        "repo": "jordon-sudo/Claude-Mods-But-Better"
+      }
+    }
+  }
+}
